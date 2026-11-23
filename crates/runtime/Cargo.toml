@@ -17,7 +17,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # only for client_system, which hands the gpu libwayland's own display pointer
 wayland-backend = { version = "0.3.17", features = ["client_system"] }
-rustix = { version = "1", default-features = false, features = ["std", "pipe", "event"] }
+rustix = { version = "1", default-features = false, features = ["std", "pipe", "event", "mm"] }
 fontconfig = "0.11"
 ttf-parser = "0.25.1"
 # text is shaped through the font's own GSUB/GPOS, then reordered and wrapped as Unicode says

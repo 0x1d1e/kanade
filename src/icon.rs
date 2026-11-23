@@ -5,12 +5,11 @@
  */
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
-use kanade_runtime::{Color, Image, MutexExt, Rectangle};
+use kanade_runtime::{Bitmap, Color, Image, MutexExt, Rectangle, draw_svg};
 
-use crate::{raster, theme};
+use crate::theme;
 
 // rasterized at twice its size, crisp at scale 2, like the island's pictures
 const SCALE: f32 = 2.0;
@@ -221,8 +220,8 @@ pub(crate) enum Icon {
     Sliders,
 }
 
-// the icons drawn so far, by what tells their pixels apart, and the svg each was written to
-type Drawn = HashMap<(Icon, bool, [u8; 4]), PathBuf>;
+// the icons drawn so far, by what tells their pixels apart, and each rasterized bitmap
+type Drawn = HashMap<(Icon, bool, [u8; 4], u32), Arc<Bitmap>>;
 
 const DRAWN_LIMIT: usize = 256;
 
@@ -252,38 +251,43 @@ impl Icon {
     }
 
     fn image(self, side: f32, crossed: bool, ink: Color) -> Rectangle {
-        let (path, pixels) = self.source(side, crossed, ink);
+        let rect = Rectangle::new().width(side).height(side);
+        let Some(bitmap) = self.bitmap(side, crossed, ink) else {
+            return rect;
+        };
 
-        Rectangle::new()
-            .width(side)
-            .height(side)
-            .fill(Image::stretch(path).thumbnail(pixels, pixels))
+        rect.fill(Image::contain_bitmap(bitmap))
     }
 
     /*
-     * the svg and the pixels it is drawn at, which with the path is what the runtime caches the
-     * raster by; the same icon at the same size and ink gives the same pair every frame
+     * the rasterized bitmap at `pixels`, cached by `(icon, crossed, ink, pixels)` so the same
+     * icon at the same size and ink shares one `Arc<Bitmap>` (and one GPU texture) every frame
      */
-    fn source(self, side: f32, crossed: bool, ink: Color) -> (PathBuf, u32) {
+    fn bitmap(self, side: f32, crossed: bool, ink: Color) -> Option<Arc<Bitmap>> {
         let pixels = (side * SCALE).round() as u32;
+        if pixels == 0 {
+            return None;
+        }
 
         let crossed = crossed || self == Icon::MicrophoneMuted;
         let ink = [ink.red(), ink.green(), ink.blue(), ink.alpha()];
-        let key = (self.drawn_as(), crossed, ink);
+        let key = (self.drawn_as(), crossed, ink, pixels);
 
-        if let Some(path) = DRAWN.locked().get(&key) {
-            return (path.clone(), pixels);
+        if let Some(bitmap) = DRAWN.locked().get(&key) {
+            return Some(Arc::clone(bitmap));
         }
 
-        let path = raster::write("icons", "svg", key.0.svg(crossed, ink).as_bytes());
+        let svg = key.0.svg(crossed, ink);
+        let (width, height, rgba) = draw_svg(svg.as_bytes(), pixels as f32)?;
+        let bitmap = Arc::new(Bitmap::from_rgba(width, height, rgba));
 
         let mut drawn = DRAWN.locked();
         if drawn.len() >= DRAWN_LIMIT && !drawn.contains_key(&key) {
             drawn.clear();
         }
-        drawn.insert(key, path.clone());
+        drawn.insert(key, Arc::clone(&bitmap));
 
-        (path, pixels)
+        Some(bitmap)
     }
 
     // one icon for every Speaker level that draws the same waves

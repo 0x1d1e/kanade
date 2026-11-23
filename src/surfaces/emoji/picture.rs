@@ -36,7 +36,7 @@ fn remember(key: &'static str, picture: Option<Arc<Bitmap>>) {
 }
 
 // one worker owns rasterization; visible requests wait in a bounded queue
-const QUEUE: usize = 32;
+const QUEUE: usize = 64;
 
 static PENDING: LazyLock<Mutex<HashSet<&'static str>>> = LazyLock::new(Mutex::default);
 static REQUESTS: LazyLock<Option<SyncSender<&'static str>>> = LazyLock::new(|| {
@@ -66,42 +66,53 @@ static FACE: LazyLock<Option<Face<'static>>> = LazyLock::new(|| {
     Face::from_slice(bytes, index)
 });
 
+pub enum TilePicture {
+    Ready(Arc<Bitmap>),
+    Pending,
+    Missing,
+}
+
 // `emoji`'s picture, decoded the first time it is asked for
-pub fn picture(emoji: &str) -> Option<Arc<Bitmap>> {
+pub fn picture(emoji: &str) -> TilePicture {
     // a string not of the table's own is not one this memo can hold
-    let key = emojis::get(emoji).map(|emoji| emoji.as_str())?;
+    let Some(key) = emojis::get(emoji).map(|emoji| emoji.as_str()) else {
+        return TilePicture::Missing;
+    };
 
     if let Some(known) = PICTURES.locked().get(key) {
-        return known.clone();
+        return match known {
+            Some(bitmap) => TilePicture::Ready(Arc::clone(bitmap)),
+            None => TilePicture::Missing,
+        };
     }
 
     if FACE.is_none() {
         remember(key, None);
-        return None;
+        return TilePicture::Missing;
     }
 
     if !PENDING.locked().insert(key) {
-        return None;
+        return TilePicture::Pending;
     }
 
     let Some(requests) = REQUESTS.as_ref() else {
         PENDING.locked().remove(key);
         remember(key, None);
-        return None;
+        return TilePicture::Missing;
     };
 
     match requests.try_send(key) {
-        Ok(()) => {}
+        Ok(()) => TilePicture::Pending,
         Err(TrySendError::Full(_)) => {
             PENDING.locked().remove(key);
+            TilePicture::Pending
         }
         Err(TrySendError::Disconnected(_)) => {
             PENDING.locked().remove(key);
             remember(key, None);
+            TilePicture::Missing
         }
     }
-
-    None
 }
 
 // what the emoji font holds for `emoji`, shaped as the Surface would draw it

@@ -5,6 +5,10 @@ use vello::wgpu::{
 
 use super::{Gpu, texture};
 
+// keep enough spares for a canvas/group pass and a vello scratch without retaining transient spikes
+const MAX_SPARE_CANVAS: usize = 2;
+const MAX_SPARE_SCRATCH: usize = 1;
+
 /*
  * textures the size of the window are needed several times a frame,
  * so finished ones are kept and handed out again instead of allocated
@@ -30,7 +34,19 @@ impl Gpu {
     }
 
     pub(super) fn give_back(&mut self, texture: Texture) {
-        self.spare.push(texture);
+        let usage = texture.usage();
+        let limit = if usage == texture::CANVAS {
+            MAX_SPARE_CANVAS
+        } else if usage == texture::SCRATCH {
+            MAX_SPARE_SCRATCH
+        } else {
+            return;
+        };
+
+        let retained = self.spare.iter().filter(|t| t.usage() == usage).count();
+        if retained < limit {
+            self.spare.push(texture);
+        }
     }
 
     // a size the window left is not drawn again; a spare of the size it has now still is

@@ -762,19 +762,22 @@ fn cell(
     busy: bool,
     ring: bool,
 ) -> Rectangle {
+    let in_month = date.month() == day.month();
+    let opacity = if in_month { 1.0 } else { DISABLED };
     let chosen = date == day;
     let is_today = date == today;
-    let ink = if is_today {
+    let base_ink = if is_today {
         theme::island().on_primary
     } else {
         theme::island().on_surface
     };
+    let ink = theme::faded(base_ink, opacity);
 
     let dot = Rectangle::new()
         .width(DOT)
         .height(DOT)
         .radius(DOT / 2.0)
-        .fill(theme::faded(ink, if busy { 1.0 } else { 0.0 }));
+        .fill(theme::faded(base_ink, if busy { opacity } else { 0.0 }));
 
     let number = Text::new(date.day().to_string())
         .size(theme::text::LABEL)
@@ -793,17 +796,20 @@ fn cell(
         .child(Column::new(children![number, dot]).gap(1.0).align(Center));
 
     let disc = if is_today {
-        disc.fill(theme::island().primary)
+        disc.fill(theme::faded(theme::island().primary, opacity))
     } else if chosen && !ring {
-        disc.fill(theme::island().surface_container_high)
+        disc.fill(theme::faded(
+            theme::island().surface_container_high,
+            opacity,
+        ))
     } else {
         disc
     };
     let disc = disc.border_if(chosen && ring);
-    let disc = if date.month() == day.month() {
-        disc
-    } else {
+    let disc = if !in_month && chosen && ring {
         disc.opacity(DISABLED)
+    } else {
+        disc
     };
 
     let monitor = monitor.to_owned();

@@ -683,9 +683,10 @@ fn tile(monitor: &str, visit: u64, emoji: &'static emojis::Emoji, ring: bool) ->
         .fill(theme::island().surface_container)
         .align_child(Center, Center);
 
-    let plate = match picture::picture(emoji.as_str()).map(Image::contain_bitmap) {
-        Some(picture) => plate.fill(picture),
-        None => plate.child(glyph(emoji)),
+    let plate = match picture::picture(emoji.as_str()) {
+        picture::TilePicture::Ready(bitmap) => plate.fill(Image::contain_bitmap(bitmap)),
+        picture::TilePicture::Pending => plate,
+        picture::TilePicture::Missing => plate.child(glyph(emoji)),
     };
 
     let monitor = monitor.to_owned();

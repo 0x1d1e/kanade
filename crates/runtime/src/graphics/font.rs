@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
@@ -7,6 +8,36 @@ use ttf_parser::Face;
 
 use crate::Weight;
 use crate::unpoisoned::MutexExt;
+
+const MMAP_THRESHOLD: u64 = 64 * 1024;
+
+mod mmap_file {
+    #![allow(unsafe_code)]
+
+    use std::fs::File;
+
+    use rustix::mm::{MapFlags, ProtFlags, mmap};
+
+    // Map a regular non-empty file read-only for the process lifetime; dropping `file` keeps the mapping.
+    pub(super) fn map(file: &File, len: usize) -> std::io::Result<&'static [u8]> {
+        // SAFETY: `ptr` is null so the kernel chooses a non-overlapping page-aligned mapping of `len`
+        // readable bytes backed by `file`; `len <= isize::MAX` is verified by caller and never unmapped.
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                ProtFlags::READ,
+                MapFlags::PRIVATE,
+                file,
+                0,
+            )
+        }
+        .map_err(std::io::Error::from)?;
+
+        // SAFETY: `mmap` succeeded for `len` bytes with `ProtFlags::READ`, never unmapped for process lifetime.
+        Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
+    }
+}
 
 // asked in this order for letters the text's own font lacks, so symbols resolve before CJK
 const FALLBACK_FAMILIES: [&str; 5] = [
@@ -170,8 +201,22 @@ pub fn read_file(path: &Path) -> std::io::Result<&'static [u8]> {
         return Ok(*bytes);
     }
 
-    let bytes = std::fs::read(path)?;
-    let bytes: &'static [u8] = Vec::leak(bytes);
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    let len = meta.len();
+
+    let bytes = if meta.is_file()
+        && len >= MMAP_THRESHOLD
+        && len <= isize::MAX as u64
+        && let Ok(map_len) = usize::try_from(len)
+        && let Ok(mapped) = mmap_file::map(&file, map_len)
+    {
+        drop(file);
+        mapped
+    } else {
+        drop(file);
+        Vec::leak(std::fs::read(path)?)
+    };
 
     files.insert(path.to_path_buf(), bytes);
 
@@ -389,5 +434,30 @@ mod tests {
             !std::ptr::eq(picked.raw_face().data, cjk_bytes),
             "expected DejaVu Sans (or earlier symbol fallback) ahead of Noto Sans CJK JP"
         );
+    }
+
+    #[test]
+    fn large_font_file_maps_exact_bytes_and_caches_pointer() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("kanade-font-mmap-{}.bin", std::process::id()));
+        let _cleanup = RemoveOnDrop(path.clone());
+
+        let expected: Vec<u8> = (0..(MMAP_THRESHOLD as usize + 1234))
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        std::fs::write(&path, &expected).expect("write temp font file");
+
+        let first = read_file(&path).expect("first read_file should map temp file");
+        assert_eq!(first, expected.as_slice());
+
+        let second = read_file(&path).expect("second read_file should hit cache");
+        assert!(std::ptr::eq(first, second));
     }
 }
