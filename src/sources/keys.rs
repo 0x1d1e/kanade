@@ -12,13 +12,17 @@
 //! gave it to the group.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use kanade_runtime::MutexExt;
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::OFlags;
+use rustix::io::Errno;
 
 use inotify::{EventMask, Inotify, WatchMask};
 
@@ -149,10 +153,40 @@ static FAILED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 // said once, not for every device
 static REFUSED: AtomicBool = AtomicBool::new(false);
 
+// currently active non-blocking evdev handles owned by the single `follow` loop
+struct ActiveDevices(Vec<(PathBuf, File)>);
+
+impl ActiveDevices {
+    fn new() -> Self {
+        READ.locked().clear();
+        Self(Vec::new())
+    }
+
+    fn push(&mut self, path: PathBuf, file: File) {
+        READ.locked().insert(path.clone());
+        self.0.push((path, file));
+    }
+
+    fn remove(&mut self, index: usize) -> PathBuf {
+        let (path, _file) = self.0.swap_remove(index);
+        READ.locked().remove(&path);
+        path
+    }
+}
+
+impl Drop for ActiveDevices {
+    fn drop(&mut self) {
+        let mut read = READ.locked();
+        for (path, _) in &self.0 {
+            read.remove(path);
+        }
+    }
+}
+
 /*
  * runs on its own thread for good: reads every keyboard there is, and each one that comes, for the
- * OSD's levels and lights. Ends only when /dev/input cannot be watched, the keyboards there then
- * still read
+ * OSD's levels and lights via a single `poll` loop. Ends only when /dev/input cannot be watched
+ * and no open keyboards remain
  */
 pub fn follow(reads: Reads) {
     let wanted = Wanted::of(reads);
@@ -167,38 +201,131 @@ pub fn follow(reads: Reads) {
             .map(|_| inotify)
     });
 
+    let mut devices = ActiveDevices::new();
+
     for entry in fs::read_dir(DEVICES).into_iter().flatten().flatten() {
-        read(&entry.path(), Seen::Started, reads, &wanted);
+        if let Some((path, file)) = open_device(&entry.path(), Seen::Started, &wanted) {
+            devices.push(path, file);
+        }
     }
 
     let mut inotify = match watch {
-        Ok(inotify) => inotify,
+        Ok(inotify) => Some(inotify),
         Err(error) => {
             supervise::stopped("keys", format!("cannot watch {DEVICES}: {error}"));
-            return;
+            if devices.0.is_empty() {
+                return;
+            }
+            None
         }
     };
 
-    let mut buffer = [0; 4096];
+    let mut inotify_buffer = [0; 4096];
+    let mut ready = Vec::new();
+    let mut dead = Vec::new();
 
     loop {
-        let events = match inotify.read_events_blocking(&mut buffer) {
-            Ok(events) => events,
-            Err(error) => {
-                supervise::stopped("keys", format!("lost the watch on {DEVICES}: {error}"));
-                return;
+        if inotify.is_none() && devices.0.is_empty() {
+            return;
+        }
+
+        let watch_revents;
+        ready.clear();
+
+        {
+            let mut fds = Vec::with_capacity(devices.0.len() + usize::from(inotify.is_some()));
+
+            if let Some(watch) = inotify.as_ref() {
+                fds.push(PollFd::new(watch, PollFlags::IN));
             }
-        };
+            for (_, file) in &devices.0 {
+                fds.push(PollFd::new(file, PollFlags::IN));
+            }
 
-        for event in events {
-            let seen = if event.mask.contains(EventMask::CREATE) {
-                Seen::Created
-            } else {
-                Seen::Changed
-            };
+            match poll(&mut fds, None) {
+                Ok(_) => {}
+                Err(Errno::INTR) => continue,
+                Err(error) => {
+                    supervise::stopped("keys", format!("cannot poll {DEVICES}: {error}"));
+                    return;
+                }
+            }
 
-            if let Some(name) = event.name {
-                read(&Path::new(DEVICES).join(name), seen, reads, &wanted);
+            let device_offset = usize::from(inotify.is_some());
+            watch_revents = inotify.as_ref().map(|_| fds[0].revents());
+
+            for (index, pfd) in fds[device_offset..].iter().enumerate() {
+                let revents = pfd.revents();
+                if !revents.is_empty() {
+                    ready.push((index, revents));
+                }
+            }
+        }
+
+        dead.clear();
+        for &(index, revents) in &ready {
+            let error = drain_device(&mut devices.0[index].1, reads);
+            let failed = error.or_else(|| {
+                revents
+                    .intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL)
+                    .then(|| io::ErrorKind::BrokenPipe.into())
+            });
+
+            if let Some(ended) = failed {
+                dead.push((index, ended));
+            }
+        }
+
+        for (index, ended) in dead.drain(..).rev() {
+            let device = devices.remove(index);
+            if ended.kind() != io::ErrorKind::NotFound && ended.raw_os_error() != Some(ENODEV) {
+                eprintln!("kanade: stopped reading {} ({ended})", device.display());
+            }
+        }
+
+        if let Some(revents) = watch_revents {
+            let mut lost = false;
+
+            if let Some(watch) = inotify.as_mut() {
+                loop {
+                    match watch.read_events(&mut inotify_buffer) {
+                        Ok(events) => {
+                            for event in events {
+                                let seen = if event.mask.contains(EventMask::CREATE) {
+                                    Seen::Created
+                                } else {
+                                    Seen::Changed
+                                };
+
+                                if let Some(name) = event.name
+                                    && let Some((path, file)) =
+                                        open_device(&Path::new(DEVICES).join(name), seen, &wanted)
+                                {
+                                    devices.push(path, file);
+                                }
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) => {
+                            supervise::stopped(
+                                "keys",
+                                format!("lost the watch on {DEVICES}: {error}"),
+                            );
+                            lost = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if !lost && revents.intersects(PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL) {
+                supervise::stopped("keys", format!("lost the watch on {DEVICES}"));
+                lost = true;
+            }
+
+            if lost {
+                inotify = None;
             }
         }
     }
@@ -219,17 +346,13 @@ enum Seen {
 }
 
 /*
- * opens and masks `device` here, on the watching thread, then reads it on its own, if it is a
- * keyboard with what is wanted and not read yet. Here, so every later inotify event of the same
- * device comes after this one is done with
+ * opens and masks `device` if it is a keyboard with what is wanted and not read yet
  */
-fn read(device: &Path, seen: Seen, reads: Reads, wanted: &Wanted) {
-    let Some(name) = device.file_name().and_then(|name| name.to_str()) else {
-        return;
-    };
+fn open_device(device: &Path, seen: Seen, wanted: &Wanted) -> Option<(PathBuf, File)> {
+    let name = device.file_name().and_then(|name| name.to_str())?;
 
     if !name.starts_with("event") || !can(name, &wanted.keys, wanted.lights()) {
-        return;
+        return None;
     }
 
     {
@@ -241,7 +364,7 @@ fn read(device: &Path, seen: Seen, reads: Reads, wanted: &Wanted) {
         }
 
         if failed.contains(device) || READ.locked().contains(device) {
-            return;
+            return None;
         }
     }
 
@@ -249,35 +372,19 @@ fn read(device: &Path, seen: Seen, reads: Reads, wanted: &Wanted) {
         Ok(file) => file,
         Err(error) => {
             refused(device, seen, &error);
-            return;
+            return None;
         }
     };
 
-    READ.locked().insert(device.to_owned());
-
-    let device = device.to_owned();
-    let wanted = wanted.clone();
-    let mut opened = Some(file);
-
-    supervise::spawn("keys", move || {
-        // opened again only when a panic ran it again
-        let ended = match opened.take().map_or_else(|| open(&device, &wanted), Ok) {
-            Ok(file) => listen(file, reads),
-            Err(error) => error,
-        };
-
-        READ.locked().remove(&device);
-
-        // unplugged
-        if ended.kind() != io::ErrorKind::NotFound && ended.raw_os_error() != Some(ENODEV) {
-            eprintln!("kanade: stopped reading {} ({ended})", device.display());
-        }
-    });
+    Some((device.to_owned(), file))
 }
 
-// opened and masked: not masked, it would hear every key typed, so it is not read at all
+// opened non-blocking and masked: not masked, it would hear every key typed, so it is not read at all
 fn open(device: &Path, wanted: &Wanted) -> io::Result<File> {
-    let file = File::open(device)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NONBLOCK.bits() as i32)
+        .open(device)?;
 
     clock::mask_input(&file, &[(EV_KEY, &wanted.keys), (EV_LED, wanted.lights())])?;
 
@@ -383,16 +490,17 @@ fn has(bitmap: &str, code: u16) -> bool {
         .is_some_and(|bits| bits & (1 << (code % 64)) != 0)
 }
 
-// reads one opened, masked device until it is gone; why it ended
-fn listen(mut file: File, reads: Reads) -> io::Error {
+// drains all currently buffered events from one non-blocking evdev file; returns `Some` on EOF or error
+fn drain_device(file: &mut File, reads: Reads) -> Option<io::Error> {
     let mut buffer = [0; INPUT_EVENT * 64];
 
     loop {
         let length = match file.read(&mut buffer) {
-            Ok(0) => return io::ErrorKind::UnexpectedEof.into(),
+            Ok(0) => return Some(io::ErrorKind::UnexpectedEof.into()),
             Ok(length) => length,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return None,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return error,
+            Err(error) => return Some(error),
         };
 
         for bytes in buffer[..length].as_chunks::<INPUT_EVENT>().0 {
@@ -407,4 +515,49 @@ fn listen(mut file: File, reads: Reads) -> io::Error {
 
 fn turned(mode: Mode) -> bool {
     LIT.locked().get_or_insert_with(Lights::default).turn(mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw_event(kind: u16, code: u16, value: i32) -> InputEvent {
+        let mut bytes = [0u8; INPUT_EVENT];
+        let off = INPUT_EVENT - 8;
+        bytes[off..off + 2].copy_from_slice(&kind.to_ne_bytes());
+        bytes[off + 2..off + 4].copy_from_slice(&code.to_ne_bytes());
+        bytes[off + 4..off + 8].copy_from_slice(&value.to_ne_bytes());
+        InputEvent::of(&bytes)
+    }
+
+    #[test]
+    fn heard_filters_keys_and_lights() {
+        assert_eq!(
+            heard(raw_event(EV_KEY, KEY_VOLUMEUP, 1)),
+            Some(Input::Key(Key::Speaker))
+        );
+        assert_eq!(
+            heard(raw_event(EV_KEY, KEY_BRIGHTNESSDOWN, 2)),
+            Some(Input::Key(Key::Brightness))
+        );
+        // key release is ignored
+        assert_eq!(heard(raw_event(EV_KEY, KEY_VOLUMEUP, 0)), None);
+        // non-level keycode (e.g. letter A = 30) is ignored
+        assert_eq!(heard(raw_event(EV_KEY, 30, 1)), None);
+        assert_eq!(
+            heard(raw_event(EV_LED, LED_CAPSL, 1)),
+            Some(Input::Light(Mode::CapsLock(true)))
+        );
+        assert_eq!(
+            heard(raw_event(EV_LED, LED_NUML, 0)),
+            Some(Input::Light(Mode::NumLock(false)))
+        );
+    }
+
+    #[test]
+    fn sysfs_bitmap_parses_reverse_hex_words() {
+        // bit 115 is in word 1 (bit 51 = 0x8000000000000)
+        assert!(has("8000000000000 0", KEY_VOLUMEUP));
+        assert!(!has("8000000000000 0", KEY_VOLUMEDOWN));
+    }
 }

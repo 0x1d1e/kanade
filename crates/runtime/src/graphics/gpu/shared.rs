@@ -7,15 +7,14 @@ use vello::wgpu::{
     Adapter, Backends, Device, DeviceDescriptor, DeviceLostReason, Instance, InstanceDescriptor,
     MemoryHints, Queue, RequestAdapterOptions, Surface,
 };
-use vello::{AaSupport, RendererOptions};
 
 use super::wait::wait;
 
 /*
  * one gpu device for every window: separate devices are separate contexts the driver switches
  * between, and each compiles every shader again on its first frame. Closing a normal window
- * replaces both initialized renderers and drops the buffer pools its larger target needed;
- * the next frame does not compile the shaders again, this close does, once per renderer
+ * drops both initialized renderers and the buffer pools its larger target needed; the next frame
+ * that needs one lazily starts it again
  */
 #[derive(Clone)]
 pub struct Shared {
@@ -54,33 +53,21 @@ pub(super) fn current() -> Option<Shared> {
     SHARED.with_borrow(Clone::clone)
 }
 
-// vello's pool lives in the renderer; replacing it on this device drops those buffers
+// vello's pool lives in the renderer; dropping it on this device releases those buffers
 pub(crate) fn release_pool() {
     let Some(shared) = current() else {
         return;
     };
 
-    let mut replaced = false;
-    if let Some(vello) = shared.vello.borrow_mut().as_mut() {
-        *vello = vello::Renderer::new(&shared.device, renderer_options())
-            .expect("failed to start vello");
-        replaced = true;
-    }
+    let dropped = shared.vello.borrow_mut().take().is_some();
 
-    super::flush::release_pool(&shared.device);
+    super::flush::release_pool();
 
     // dropping the renderers queues buffer destruction; process it even if no frame follows
     let _ = shared.device.poll(vello::wgpu::PollType::Poll);
 
-    if replaced {
+    if dropped {
         shared.atlas_drops.set(shared.atlas_drops.get() + 1);
-    }
-}
-
-fn renderer_options() -> RendererOptions {
-    RendererOptions {
-        antialiasing_support: AaSupport::area_only(),
-        ..RendererOptions::default()
     }
 }
 

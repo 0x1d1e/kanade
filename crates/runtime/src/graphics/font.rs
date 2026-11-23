@@ -8,8 +8,14 @@ use ttf_parser::Face;
 use crate::Weight;
 use crate::unpoisoned::MutexExt;
 
-// asked in this order for letters the text's own font lacks, like japanese
-const FALLBACK_FAMILIES: [&str; 2] = ["Noto Sans", "Noto Sans CJK JP"];
+// asked in this order for letters the text's own font lacks, so symbols resolve before CJK
+const FALLBACK_FAMILIES: [&str; 5] = [
+    "Noto Sans",
+    "Noto Sans Symbols",
+    "Noto Sans Symbols 2",
+    "DejaVu Sans",
+    "Noto Sans CJK JP",
+];
 
 static DEFAULT_FAMILY: LazyLock<Mutex<String>> =
     LazyLock::new(|| Mutex::new(String::from("sans-serif")));
@@ -234,9 +240,14 @@ fn fallback(letter: char) -> Option<&'static Face<'static>> {
 
 /*
  * fontconfig ranks having the letter above the family name, so any font
- * with it ties with noto; the first noto font that has it wins, any other
- * font with it is kept in case no noto font has the letter
+ * with it ties with noto; the first preferred fallback (Noto or listed in
+ * `FALLBACK_FAMILIES`) that has it wins, any other font with it is kept
+ * in case no preferred font has the letter
  */
+fn is_preferred_family(family: &str) -> bool {
+    family.starts_with("Noto") || FALLBACK_FAMILIES.contains(&family)
+}
+
 fn find_covering(letter: char) -> Option<&'static Face<'static>> {
     let fontconfig = Fontconfig::new()?;
 
@@ -269,10 +280,10 @@ fn find_covering(letter: char) -> Option<&'static Face<'static>> {
 
         let index = candidate.face_index().unwrap_or(0) as u32;
 
-        let noto = family.starts_with("Noto");
+        let preferred = is_preferred_family(family);
 
-        // opening a font file is slow, so a second non-noto font isn't tried
-        if !noto && other.is_some() {
+        // opening a font file is slow, so a second non-preferred font isn't tried
+        if !preferred && other.is_some() {
             continue;
         }
 
@@ -286,7 +297,7 @@ fn find_covering(letter: char) -> Option<&'static Face<'static>> {
             break;
         }
 
-        if noto {
+        if preferred {
             return Some(face);
         }
 
@@ -346,5 +357,37 @@ mod tests {
             let other = open(path, 1).expect("second face in collection should open");
             assert!(std::ptr::eq(first.raw_face().data, other.raw_face().data));
         }
+    }
+
+    #[test]
+    fn fallback_families_are_preferred_over_later_cjk_candidates() {
+        assert!(is_preferred_family("DejaVu Sans"));
+        assert!(is_preferred_family("Noto Sans Symbols"));
+        assert!(!is_preferred_family("Some Other Font"));
+
+        let Some(fontconfig) = Fontconfig::new() else {
+            return;
+        };
+        let Ok(cjk) = fontconfig.find("Noto Sans CJK JP", None) else {
+            return;
+        };
+        let Ok(dejavu) = fontconfig.find("DejaVu Sans", None) else {
+            return;
+        };
+        let Some(dejavu_face) = open(&dejavu.path, 0) else {
+            return;
+        };
+        if dejavu_face.glyph_index('≠').is_none() {
+            return;
+        }
+        let Ok(cjk_bytes) = read_file(&cjk.path) else {
+            return;
+        };
+
+        let picked = find_covering('≠').expect("fallback font should cover ≠");
+        assert!(
+            !std::ptr::eq(picked.raw_face().data, cjk_bytes),
+            "expected DejaVu Sans (or earlier symbol fallback) ahead of Noto Sans CJK JP"
+        );
     }
 }

@@ -15,12 +15,8 @@ thread_local! {
     static PATHS: RefCell<Option<Renderer>> = const { RefCell::new(None) };
 }
 
-pub(super) fn release_pool(device: &Device) {
-    PATHS.with_borrow_mut(|paths| {
-        if let Some(paths) = paths {
-            *paths = renderer(device);
-        }
-    });
+pub(super) fn release_pool() {
+    PATHS.with_borrow_mut(|paths| *paths = None);
 }
 
 impl Gpu {
@@ -73,11 +69,17 @@ impl Gpu {
                     .expect("failed to draw scene");
             });
         } else {
-            // the atlas is dropped when the renderer holding it is replaced (shared.rs)
+            // ensure the shared renderer exists before `keep_atlas` marks images/glyphs dirty on it
+            {
+                let mut vello = self.vello.borrow_mut();
+                vello.get_or_insert_with(|| renderer(&self.device));
+            }
+
+            // the atlas is dropped when the shared renderer is dropped (shared.rs)
             self.keep_atlas();
 
             let mut vello = self.vello.borrow_mut();
-            let vello = vello.get_or_insert_with(|| renderer(&self.device));
+            let vello = vello.as_mut().expect("vello renderer initialized above");
 
             vello
                 .render_to_texture(&self.device, &self.queue, scene, &target, &params)

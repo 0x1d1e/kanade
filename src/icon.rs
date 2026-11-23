@@ -87,6 +87,14 @@ const DATA: &str = include_str!("icons/data.svg");
 const UNDO: &str = include_str!("icons/undo.svg");
 const SLIDERS: &str = include_str!("icons/sliders.svg");
 const COLUMNS: &str = include_str!("icons/columns.svg");
+const MUSIC: &str = concat!(
+    r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+"#,
+    "<path d=\"M7.8 14.5V4.8L16.8 3.3V13\" stroke-linejoin=\"round\"/>\n",
+    "<circle cx=\"5.6\" cy=\"14.5\" r=\"2.2\"/>\n",
+    "<circle cx=\"14.6\" cy=\"13\" r=\"2.2\"/>\n",
+    "</svg>\n",
+);
 
 // drawn, not a font's glyph, so it looks the same whatever fonts the machine has
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -144,6 +152,7 @@ pub(crate) enum Icon {
     Play,
     Pause,
     Next,
+    Music,
 
     // the cross that closes a notification
     Dismiss,
@@ -319,6 +328,7 @@ impl Icon {
             Icon::Play => &[PLAY],
             Icon::Pause => &[PAUSE],
             Icon::Next => &[NEXT],
+            Icon::Music => &[MUSIC],
             Icon::Dismiss => &[DISMISS],
             Icon::Back => &[BACK],
             Icon::Forward => &[FORWARD],

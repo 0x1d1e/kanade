@@ -10,6 +10,7 @@ use kanade_runtime::{
 };
 
 use crate::config;
+use crate::icon::Icon;
 use crate::island::activity::Track;
 use crate::island::fade::{Dissolve, InPlace, swap};
 use crate::island::motion::Mode;
@@ -173,12 +174,14 @@ impl<'a> Change<'a> {
  * will, and for web art, all at the same size
  */
 pub(crate) fn art(track: &Track, side: f32, radius: f32) -> Stack {
-    tile(
+    let roles = theme::island();
+
+    tile_with(
         track.art.as_deref(),
-        "\u{266a}",
+        Icon::Music.on(side * 0.5, roles.on_surface_variant),
         side,
         radius,
-        &theme::island(),
+        &roles,
     )
 }
 
@@ -190,17 +193,31 @@ pub(crate) fn tile(
     radius: f32,
     roles: &ThemeRoles,
 ) -> Stack {
+    tile_with(
+        picture,
+        Text::new(mark)
+            .size(side * 0.5)
+            .color(roles.on_surface_variant),
+        side,
+        radius,
+        roles,
+    )
+}
+
+fn tile_with(
+    picture: Option<&str>,
+    mark: impl Widget + 'static,
+    side: f32,
+    radius: f32,
+    roles: &ThemeRoles,
+) -> Stack {
     let tile = Rectangle::new()
         .width(side)
         .height(side)
         .radius(radius)
         .fill(roles.surface_container_high)
         .align_child(Center, Center)
-        .child(
-            Text::new(mark)
-                .size(side * 0.5)
-                .color(roles.on_surface_variant),
-        );
+        .child(mark);
 
     let mut layers = children![tile];
 

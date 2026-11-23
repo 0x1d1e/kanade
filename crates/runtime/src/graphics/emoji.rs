@@ -15,7 +15,7 @@ use crate::graphics::image::{Bitmap, decode_png};
 // the size asked of the font, which gives its nearest strike
 const PIXELS: u16 = 256;
 
-const CACHE_LIMIT: usize = 256;
+const CACHE_LIMIT: usize = 96;
 
 // the picture and where it sits, in the strike's own pixels
 pub struct Picture {
