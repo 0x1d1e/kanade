@@ -33,7 +33,7 @@ use smithay_client_toolkit::session_lock::{
 use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
-use tiny_skia::{BlendMode, Pixmap, PixmapPaint, Transform as TinyTransform};
+use tiny_skia::{BlendMode, IntRect, Pixmap, PixmapPaint, Transform as TinyTransform};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
@@ -91,6 +91,9 @@ struct Base {
 
     // nothing but the caret changed since it was painted
     fresh: bool,
+
+    // the caret bounds drawn on the last committed frame, if any
+    caret: Option<IntRect>,
 }
 
 // what a backdrop is worked out for: the backdrop, at a size in physical pixels and a scale
@@ -785,6 +788,7 @@ impl State {
             .filter_map(|screen| screen.base.as_mut())
         {
             base.fresh = false;
+            base.caret = None;
         }
 
         self.repaint();
@@ -835,6 +839,8 @@ impl State {
         }
 
         let mut under = None;
+        let mut prev_caret = None;
+        let mut is_kept = false;
         let pixmap = match self.scenes.get(&name) {
             Some(scene) => {
                 let look = Look {
@@ -856,15 +862,14 @@ impl State {
                 };
 
                 // a blink keeps the last frame, which a shake or a change since has outdated
-                let kept = self.screens[index]
-                    .base
-                    .take()
-                    .filter(|base| {
-                        base.fresh
-                            && shaken.is_none()
-                            && (base.pixmap.width(), base.pixmap.height()) == size
-                    })
-                    .map(|base| base.pixmap);
+                let previous = self.screens[index].base.take().filter(|base| {
+                    base.fresh
+                        && shaken.is_none()
+                        && (base.pixmap.width(), base.pixmap.height()) == size
+                });
+                prev_caret = previous.as_ref().and_then(|base| base.caret);
+                is_kept = previous.is_some();
+                let kept = previous.map(|base| base.pixmap);
                 let painted = kept.or_else(|| guarded(|| paint::paint(&look, size)));
 
                 painted.map(|mut pixmap| {
@@ -891,10 +896,15 @@ impl State {
             return;
         };
 
-        self.commit(index, &pixmap, (width, height), scale);
+        let next_caret = under.as_ref().map(|(bounds, _)| *bounds);
+        let damage = is_kept
+            .then(|| caret_damage(prev_caret, next_caret, pixmap.width(), pixmap.height()))
+            .flatten();
+
+        let committed = self.commit(index, &pixmap, (width, height), scale, damage);
 
         // the frame back without its caret, kept for the next blink
-        if keep {
+        if keep && committed {
             if let Some((bounds, behind)) = under {
                 let source = PixmapPaint {
                     blend_mode: BlendMode::Source,
@@ -912,12 +922,20 @@ impl State {
             self.screens[index].base = Some(Base {
                 pixmap,
                 fresh: true,
+                caret: next_caret,
             });
         }
     }
 
     // `pixmap` shown on the lock surface `index`, `size` logical pixels big
-    fn commit(&mut self, index: usize, pixmap: &Pixmap, size: (u32, u32), scale: f32) {
+    fn commit(
+        &mut self,
+        index: usize,
+        pixmap: &Pixmap,
+        size: (u32, u32),
+        scale: f32,
+        damage: Option<IntRect>,
+    ) -> bool {
         let (width, height) = (pixmap.width(), pixmap.height());
         let stride = width * 4;
 
@@ -931,7 +949,7 @@ impl State {
         }
         let Some(pool) = &mut self.pool else {
             eprintln!("kanade: the lock screen has no shared memory to draw in");
-            return;
+            return false;
         };
 
         let format = match self.order {
@@ -943,7 +961,7 @@ impl State {
                 Ok(created) => created,
                 Err(error) => {
                     eprintln!("kanade: the lock screen cannot draw a frame: {error}");
-                    return;
+                    return false;
                 }
             };
 
@@ -951,7 +969,7 @@ impl State {
             Order::Rgba => {
                 if !filled(canvas, pixmap.data()) {
                     eprintln!("kanade: the lock screen's buffer is smaller than its frame");
-                    return;
+                    return false;
                 }
             }
             Order::Bgra => {
@@ -975,11 +993,20 @@ impl State {
         }
 
         if buffer.attach_to(surface).is_err() {
-            return;
+            return false;
         }
         // `damage_buffer` came in version 4
         if surface.version() >= 4 {
-            surface.damage_buffer(0, 0, width as i32, height as i32);
+            if let Some(damage) = damage {
+                surface.damage_buffer(
+                    damage.x(),
+                    damage.y(),
+                    damage.width() as i32,
+                    damage.height() as i32,
+                );
+            } else {
+                surface.damage_buffer(0, 0, width as i32, height as i32);
+            }
         } else {
             surface.damage(0, 0, i32::MAX, i32::MAX);
         }
@@ -989,6 +1016,7 @@ impl State {
         screen.shown = true;
         screen.owed = false;
         let _ = self.connection.flush();
+        true
     }
 
     // the password emptied, every byte it held zeroed first
@@ -1093,6 +1121,26 @@ fn physical((width, height): (u32, u32), scale: f32) -> (u32, u32) {
         (width as f32 * scale).round().max(1.0) as u32,
         (height as f32 * scale).round().max(1.0) as u32,
     )
+}
+
+fn caret_damage(
+    prev: Option<IntRect>,
+    next: Option<IntRect>,
+    width: u32,
+    height: u32,
+) -> Option<IntRect> {
+    let union = match (prev, next) {
+        (Some(a), Some(b)) => IntRect::from_ltrb(
+            a.left().min(b.left()),
+            a.top().min(b.top()),
+            a.right().max(b.right()),
+            a.bottom().max(b.bottom()),
+        )?,
+        (Some(rect), None) | (None, Some(rect)) => rect,
+        (None, None) => return None,
+    };
+
+    IntRect::from_xywh(0, 0, width, height)?.intersect(&union)
 }
 
 impl SessionLockHandler for State {
@@ -1490,5 +1538,33 @@ mod tests {
         assert!(buffer[data.len()..].iter().all(|byte| *byte == 0xAA));
 
         assert!(!filled(&mut buffer[..data.len() - 1], &data));
+    }
+
+    #[test]
+    fn caret_damage_unions_and_clamps_bounds() {
+        let a = IntRect::from_xywh(10, 20, 3, 18).unwrap();
+        let b = IntRect::from_xywh(14, 18, 4, 22).unwrap();
+
+        assert_eq!(caret_damage(None, None, 100, 100), None);
+        assert_eq!(caret_damage(Some(a), None, 100, 100), Some(a));
+        assert_eq!(caret_damage(None, Some(b), 100, 100), Some(b));
+        assert_eq!(
+            caret_damage(Some(a), Some(b), 100, 100),
+            IntRect::from_ltrb(10, 18, 18, 40)
+        );
+        // clamped to the buffer bounds
+        assert_eq!(
+            caret_damage(Some(a), Some(b), 16, 35),
+            IntRect::from_ltrb(10, 18, 16, 35)
+        );
+        assert_eq!(
+            caret_damage(
+                Some(IntRect::from_xywh(120, 20, 2, 10).unwrap()),
+                None,
+                100,
+                100
+            ),
+            None
+        );
     }
 }

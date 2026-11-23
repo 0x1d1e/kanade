@@ -7,7 +7,7 @@ use vello::wgpu::{
 use ttf_parser::Face;
 
 use crate::graphics::Color;
-use crate::graphics::gpu::texture;
+use crate::graphics::gpu::{FrameEncoder, texture};
 
 use super::Quads;
 use super::clip::Clips;
@@ -19,15 +19,24 @@ impl Quads {
      * a letter that would make a full atlas start over is never gathered here: `letter_in_order`
      * draws the batch first, so nothing reads the atlas, then places the letter in its own place
      */
-    pub fn draw(&mut self, device: &Device, queue: &Queue, canvas: &Texture) {
+    pub(in crate::graphics::gpu) fn draw(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        canvas: &Texture,
+        frame: &mut FrameEncoder,
+    ) {
         loop {
             let deferred = std::mem::take(&mut self.deferred);
 
-            self.paint(device, queue, canvas);
+            self.paint(device, canvas, frame);
 
             if deferred.is_empty() {
                 return;
             }
+
+            // flush unsubmitted passes reading the current atlas before refilling it
+            frame.flush(device, queue);
 
             /*
              * nothing reads the atlas after `paint`, so these go in now; `letter_in_order` should
@@ -55,11 +64,12 @@ impl Quads {
      * over the quads gathered after it
      */
     #[allow(clippy::too_many_arguments)]
-    pub fn letter_in_order(
+    pub(in crate::graphics::gpu) fn letter_in_order(
         &mut self,
         device: &Device,
         queue: &Queue,
         canvas: &Texture,
+        frame: &mut FrameEncoder,
         face: &'static Face<'static>,
         id: u16,
         size: f32,
@@ -68,6 +78,10 @@ impl Quads {
         y: f32,
         clips: Clips,
     ) {
+        if self.waiting.is_empty() {
+            frame.flush_if_atlas_used(device, queue);
+        }
+
         let put_off = self.deferred.len();
 
         self.letter(device, queue, face, id, size, color, x, y, clips);
@@ -79,12 +93,13 @@ impl Quads {
         // it was put off, so take it back, draw what reads the atlas, then place it where it belongs
         self.deferred.truncate(put_off);
 
-        self.draw(device, queue, canvas);
+        self.draw(device, queue, canvas, frame);
+        frame.flush(device, queue);
 
         self.letter(device, queue, face, id, size, color, x, y, clips);
     }
 
-    fn paint(&mut self, device: &Device, queue: &Queue, canvas: &Texture) {
+    fn paint(&mut self, device: &Device, canvas: &Texture, frame: &mut FrameEncoder) {
         if self.waiting.is_empty() {
             return;
         }
@@ -135,7 +150,7 @@ impl Quads {
 
         let target = texture::view(canvas);
 
-        let mut encoder = device.create_command_encoder(&Default::default());
+        let encoder = frame.acquire(device);
 
         {
             let attachment = RenderPassColorAttachment {
@@ -170,7 +185,6 @@ impl Quads {
             }
         }
 
-        let submission = queue.submit([encoder.finish()]);
-        super::super::drain::intermediate_submission(device, Some(submission));
+        frame.mark_atlas_used();
     }
 }

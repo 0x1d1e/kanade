@@ -128,7 +128,7 @@ impl Gpu {
             },
         };
 
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let encoder = self.frame.acquire(&self.device);
 
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -143,9 +143,6 @@ impl Gpu {
             // the six corners of the rectangle's two triangles
             pass.draw(0..6, 0..1);
         }
-
-        let submission = self.queue.submit([encoder.finish()]);
-        super::drain::intermediate_submission(&self.device, Some(submission));
     }
 
     fn uniform(&self, values: [f32; 4]) -> Buffer {

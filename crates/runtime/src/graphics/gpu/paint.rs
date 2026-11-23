@@ -182,6 +182,7 @@ impl Gpu {
                 &self.device,
                 &self.queue,
                 canvas,
+                &mut self.frame,
                 face,
                 id,
                 size,
@@ -236,7 +237,8 @@ impl Gpu {
         canvas: &Texture,
         clips: Clips,
     ) {
-        self.quads.draw(&self.device, &self.queue, canvas);
+        self.quads
+            .draw(&self.device, &self.queue, canvas, &mut self.frame);
 
         let mut paths = Vec::new();
 
@@ -267,7 +269,8 @@ impl Gpu {
     }
 
     fn flush(&mut self, scene: &mut Scene, canvas: &Texture) {
-        self.quads.draw(&self.device, &self.queue, canvas);
+        self.quads
+            .draw(&self.device, &self.queue, canvas, &mut self.frame);
 
         self.paint(scene, canvas);
     }

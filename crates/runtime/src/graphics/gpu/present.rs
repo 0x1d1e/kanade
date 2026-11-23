@@ -32,7 +32,7 @@ impl Gpu {
 
         let target = frame.texture.create_view(&Default::default());
 
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut encoder = self.frame.take_or_create(&self.device);
 
         self.present.run(
             &self.device,

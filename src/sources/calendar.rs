@@ -1826,6 +1826,7 @@ fn series(calendar: ICalendar) -> Vec<ICalendar> {
     }
 
     let mut head = Vec::new();
+    let mut timezones = Vec::new();
     let mut rest = Vec::new();
     let mut each: Vec<(Option<String>, Vec<ICalendarComponent>)> = Vec::new();
 
@@ -1833,8 +1834,11 @@ fn series(calendar: ICalendar) -> Vec<ICalendar> {
         component.component_ids.clear();
 
         match component.component_type {
-            ICalendarComponentType::VCalendar | ICalendarComponentType::VTimezone => {
+            ICalendarComponentType::VCalendar => {
                 head.push(component);
+            }
+            ICalendarComponentType::VTimezone => {
+                timezones.push(component);
             }
             ICalendarComponentType::VEvent => {
                 let key = uid(&component).filter(|uid| recurring.contains(uid));
@@ -1860,9 +1864,40 @@ fn series(calendar: ICalendar) -> Vec<ICalendar> {
         }
     }
 
-    // the VCALENDAR first, as calcard reads a calendar's root
+    fn tzid(component: &ICalendarComponent) -> Option<&str> {
+        component
+            .property(&ICalendarProperty::Tzid)
+            .and_then(|entry| entry.values.first())
+            .and_then(|value| value.as_text())
+    }
+
+    // the VCALENDAR first, as calcard reads a calendar's root, then only time zones these events name
     let with_head = |events: Vec<ICalendarComponent>| {
-        let mut components: Vec<ICalendarComponent> = head.iter().cloned().chain(events).collect();
+        let mut components: Vec<ICalendarComponent> = Vec::with_capacity(head.len() + events.len());
+        components.extend(head.iter().cloned());
+        {
+            let referenced: HashSet<&str> = events
+                .iter()
+                .flat_map(|component| &component.entries)
+                .flat_map(|entry| {
+                    let params = entry
+                        .parameters(&ICalendarParameterName::Tzid)
+                        .filter_map(|value| value.as_text());
+                    let values = (entry.name == ICalendarProperty::Tzid)
+                        .then(|| entry.values.iter().filter_map(|value| value.as_text()))
+                        .into_iter()
+                        .flatten();
+                    params.chain(values)
+                })
+                .collect();
+
+            for tz in &timezones {
+                if tzid(tz).is_some_and(|id| referenced.contains(id)) {
+                    components.push(tz.clone());
+                }
+            }
+        }
+        components.extend(events);
         link(&mut components);
 
         ICalendar { components }
@@ -2997,5 +3032,73 @@ mod tests {
         reread_config();
         assert_eq!(Calendars::read().generation, after_path_change);
         assert_eq!(Calendars::read().files, 1);
+    }
+
+    #[test]
+    fn series_keeps_only_referenced_vtimezones_and_preserves_occurrences() {
+        let vtimezone = |tzid: &str, location: &str| {
+            format!(
+                "BEGIN:VTIMEZONE\r\n\
+                 TZID:{tzid}\r\n\
+                 X-LIC-LOCATION:{location}\r\n\
+                 BEGIN:STANDARD\r\n\
+                 TZOFFSETFROM:+0000\r\n\
+                 TZOFFSETTO:+0000\r\n\
+                 TZNAME:STD\r\n\
+                 DTSTART:19700101T000000\r\n\
+                 END:STANDARD\r\n\
+                 END:VTIMEZONE\r\n"
+            )
+        };
+
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n{}{}{}{}{}{}{}END:VCALENDAR\r\n",
+            vtimezone("Custom/NewYork", "America/New_York"),
+            vtimezone("Custom/Tokyo", "Asia/Tokyo"),
+            vtimezone("Custom/London", "Europe/London"),
+            vtimezone("Custom/Unused", "Europe/Paris"),
+            event(&[
+                "UID:ny",
+                "SUMMARY:NY Daily",
+                "DTSTART;TZID=Custom/NewYork:20261001T090000",
+                "DURATION:PT1H",
+                "RRULE:FREQ=DAILY",
+            ]),
+            event(&[
+                "UID:tokyo",
+                "SUMMARY:Tokyo Daily",
+                "DTSTART;TZID=Custom/Tokyo:20261001T090000",
+                "DURATION:PT1H",
+                "RRULE:FREQ=DAILY",
+            ]),
+            event(&[
+                "UID:london",
+                "SUMMARY:London Once",
+                "DTSTART;TZID=Custom/London:20261005T120000",
+                "DURATION:PT1H",
+            ]),
+        );
+
+        let raw = parse(&ics).expect("a calendar");
+        assert_eq!(raw.len(), 1);
+
+        let split: Vec<ICalendar> = raw.clone().into_iter().flat_map(series).collect();
+        assert_eq!(split.len(), 3);
+
+        let tzids = |cal: &ICalendar| -> Vec<String> {
+            cal.timezones()
+                .filter_map(|tz| text(tz, &ICalendarProperty::Tzid))
+                .collect()
+        };
+        assert_eq!(tzids(&split[0]), ["Custom/NewYork"]);
+        assert_eq!(tzids(&split[1]), ["Custom/Tokyo"]);
+        assert_eq!(tzids(&split[2]), ["Custom/London"]);
+
+        let from = day(2026, 10, 5);
+        let to = day(2026, 10, 7);
+        assert_eq!(
+            complete(&split, from, to, plus_two),
+            complete(&raw, from, to, plus_two)
+        );
     }
 }

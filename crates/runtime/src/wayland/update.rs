@@ -3,7 +3,7 @@ use wayland_client::{
     protocol::wl_region::{self, WlRegion},
 };
 
-use crate::{InputArea, LayerWindow, ui_scale};
+use crate::{InputArea, LayerWindow, WindowSize, ui_scale};
 
 use super::{
     WaylandState,
@@ -131,6 +131,15 @@ impl OpenWindow {
 
         if cleared {
             crate::graphics::after_frame();
+            if matches!(
+                self.role,
+                Role::Layer { settings, .. }
+                    if settings.width == WindowSize::Full || settings.height == WindowSize::Full
+            ) {
+                crate::graphics::drain();
+                crate::graphics::release_pool();
+                crate::allocator::trim_heap();
+            }
         }
     }
 }

@@ -49,7 +49,7 @@ impl Gpu {
         Some(self.spare.swap_remove(index))
     }
 
-    fn clear(&self, canvas: &Texture) {
+    fn clear(&mut self, canvas: &Texture) {
         let view = texture::view(canvas);
 
         let attachment = RenderPassColorAttachment {
@@ -62,14 +62,11 @@ impl Gpu {
             },
         };
 
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let encoder = self.frame.acquire(&self.device);
 
         encoder.begin_render_pass(&RenderPassDescriptor {
             color_attachments: &[Some(attachment)],
             ..Default::default()
         });
-
-        let submission = self.queue.submit([encoder.finish()]);
-        super::drain::intermediate_submission(&self.device, Some(submission));
     }
 }

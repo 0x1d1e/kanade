@@ -28,19 +28,16 @@ impl Gpu {
     pub(super) fn erase_covered(&mut self, scene: &Scene, canvas: &Texture, strength: f32) {
         let coverage = self.render(scene, canvas);
 
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let encoder = self.frame.acquire(&self.device);
 
         // the shape still needs premultiplying, and its alpha is scaled by the strength
         self.erase.run(
             &self.device,
-            &mut encoder,
+            encoder,
             &texture::view(&coverage),
             &texture::view(canvas),
             [strength, 1.0, 0.0, 0.0],
         );
-
-        let submission = self.queue.submit([encoder.finish()]);
-        super::drain::intermediate_submission(&self.device, Some(submission));
 
         self.give_back(coverage);
     }

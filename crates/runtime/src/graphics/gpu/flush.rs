@@ -35,8 +35,8 @@ impl Gpu {
 
         self.painting += 1;
 
-        if let Some(kept) = self.unchanged(index, scene, canvas) {
-            self.lay(kept, canvas, 1.0, true);
+        if let Some(kept) = self.unchanged(index, scene, canvas).cloned() {
+            self.lay(&kept, canvas, 1.0, true);
         } else {
             let scratch = self.render(scene, canvas);
 
@@ -61,6 +61,9 @@ impl Gpu {
 
         let target = texture::view(&scratch);
 
+        // vello submits internally on the queue, so flush earlier recorded passes first
+        self.frame.flush(&self.device, &self.queue);
+
         if self.draws_alone(scene) {
             PATHS.with_borrow_mut(|paths| {
                 let paths = paths.get_or_insert_with(|| renderer(&self.device));
@@ -84,21 +87,24 @@ impl Gpu {
         scratch
     }
 
-    pub(super) fn lay(&self, source: &Texture, canvas: &Texture, opacity: f32, premultiply: bool) {
+    pub(super) fn lay(
+        &mut self,
+        source: &Texture,
+        canvas: &Texture,
+        opacity: f32,
+        premultiply: bool,
+    ) {
         let premultiply = if premultiply { 1.0 } else { 0.0 };
 
-        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let encoder = self.frame.acquire(&self.device);
 
         self.composite.run(
             &self.device,
-            &mut encoder,
+            encoder,
             &texture::view(source),
             &texture::view(canvas),
             [opacity, premultiply, 0.0, 0.0],
         );
-
-        let submission = self.queue.submit([encoder.finish()]);
-        super::drain::intermediate_submission(&self.device, Some(submission));
     }
 
     /*

@@ -35,7 +35,8 @@ use std::sync::Arc;
 
 use vello::peniko::ImageData;
 use vello::wgpu::{
-    BlendState, Device, Queue, Surface, SurfaceConfiguration, Texture, TextureFormat,
+    BlendState, CommandEncoder, Device, Queue, Surface, SurfaceConfiguration, Texture,
+    TextureFormat,
 };
 
 use crate::graphics::image::Bitmap;
@@ -93,6 +94,50 @@ pub struct Gpu {
     composite: Pass,
     present: Pass,
     erase: Pass,
+
+    frame: FrameEncoder,
+}
+
+/*
+ * per-frame command encoder shared across passes and submitted once in present (or flushed right
+ * before vello's internal submission or an atlas restart that would overwrite unsubmitted reads)
+ */
+#[derive(Default)]
+pub(super) struct FrameEncoder {
+    encoder: Option<CommandEncoder>,
+    atlas_used: bool,
+}
+
+impl FrameEncoder {
+    pub(super) fn acquire(&mut self, device: &Device) -> &mut CommandEncoder {
+        self.encoder
+            .get_or_insert_with(|| device.create_command_encoder(&Default::default()))
+    }
+
+    pub(super) fn mark_atlas_used(&mut self) {
+        self.atlas_used = true;
+    }
+
+    pub(super) fn flush_if_atlas_used(&mut self, device: &Device, queue: &Queue) {
+        if self.atlas_used {
+            self.flush(device, queue);
+        }
+    }
+
+    pub(super) fn flush(&mut self, device: &Device, queue: &Queue) {
+        self.atlas_used = false;
+        if let Some(encoder) = self.encoder.take() {
+            let submission = queue.submit([encoder.finish()]);
+            drain::intermediate_submission(device, Some(submission));
+        }
+    }
+
+    pub(super) fn take_or_create(&mut self, device: &Device) -> CommandEncoder {
+        self.atlas_used = false;
+        self.encoder
+            .take()
+            .unwrap_or_else(|| device.create_command_encoder(&Default::default()))
+    }
 }
 
 impl Gpu {
@@ -146,6 +191,8 @@ impl Gpu {
             composite,
             present,
             erase,
+
+            frame: FrameEncoder::default(),
         }
     }
 }

@@ -15,6 +15,8 @@ use crate::graphics::image::{Bitmap, decode_png};
 // the size asked of the font, which gives its nearest strike
 const PIXELS: u16 = 256;
 
+const CACHE_LIMIT: usize = 256;
+
 // the picture and where it sits, in the strike's own pixels
 pub struct Picture {
     pub image: Arc<Bitmap>,
@@ -43,12 +45,21 @@ thread_local! {
 pub fn picture(face: &Face, id: GlyphId) -> Option<Arc<Picture>> {
     let key: Key = (std::ptr::from_ref(face) as usize, id.0);
 
+    if let Some(cached) = PICTURES.with_borrow(|pictures| pictures.get(&key).cloned()) {
+        return cached;
+    }
+
+    let built = read(face, id).map(Arc::new);
+
     PICTURES.with_borrow_mut(|pictures| {
-        pictures
-            .entry(key)
-            .or_insert_with(|| read(face, id).map(Arc::new))
-            .clone()
-    })
+        if pictures.len() >= CACHE_LIMIT {
+            pictures.clear();
+        }
+
+        pictures.insert(key, built.clone());
+    });
+
+    built
 }
 
 fn read(face: &Face, id: GlyphId) -> Option<Picture> {

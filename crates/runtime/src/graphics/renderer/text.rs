@@ -9,6 +9,8 @@ use crate::graphics::{Area, BezierPath, Color, Corners, Outline, Renderer, Trans
 
 use super::Command;
 
+const CACHE_LIMIT: usize = 1024;
+
 thread_local! {
     /*
      * each letter's outline, read from the font once; fonts stay loaded
@@ -161,13 +163,21 @@ impl Renderer {
 fn outline(font: &Face, id: GlyphId) -> Option<BezierPath> {
     let key = (std::ptr::from_ref(font) as usize, id.0);
 
-    OUTLINES.with_borrow_mut(|outlines| {
-        let path = outlines
-            .entry(key)
-            .or_insert_with(|| read_outline(font, id));
+    if let Some(cached) = OUTLINES.with_borrow(|outlines| outlines.get(&key).cloned()) {
+        return cached;
+    }
 
-        path.clone()
-    })
+    let path = read_outline(font, id);
+
+    OUTLINES.with_borrow_mut(|outlines| {
+        if outlines.len() >= CACHE_LIMIT {
+            outlines.clear();
+        }
+
+        outlines.insert(key, path.clone());
+    });
+
+    path
 }
 
 fn read_outline(font: &Face, id: GlyphId) -> Option<BezierPath> {
