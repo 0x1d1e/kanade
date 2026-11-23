@@ -76,8 +76,10 @@ impl Gpu {
             // the atlas is dropped when the renderer holding it is replaced (shared.rs)
             self.keep_atlas();
 
-            self.vello
-                .borrow_mut()
+            let mut vello = self.vello.borrow_mut();
+            let vello = vello.get_or_insert_with(|| renderer(&self.device));
+
+            vello
                 .render_to_texture(&self.device, &self.queue, scene, &target, &params)
                 .expect("failed to draw scene");
         }

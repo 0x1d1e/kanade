@@ -20,8 +20,18 @@ const PIXELS: u16 = 128;
 
 // what each emoji's font holds, by emoji: none for one the font has no png of, and for all when
 // there is no emoji font, so they show as letters
+const PICTURES_LIMIT: usize = 256;
+
 static PICTURES: LazyLock<Mutex<HashMap<&'static str, Option<PathBuf>>>> =
     LazyLock::new(Mutex::default);
+
+fn remember(key: &'static str, picture: Option<PathBuf>) {
+    let mut pictures = PICTURES.locked();
+    if pictures.len() >= PICTURES_LIMIT && !pictures.contains_key(key) {
+        pictures.clear();
+    }
+    pictures.insert(key, picture);
+}
 
 // one worker owns rasterization; visible requests wait in a bounded queue
 const QUEUE: usize = 32;
@@ -36,7 +46,7 @@ static REQUESTS: LazyLock<Option<SyncSender<&'static str>>> = LazyLock::new(|| {
             while let Ok(key) = receive.recv() {
                 let picture = std::panic::catch_unwind(|| drawn(key)).unwrap_or(None);
 
-                PICTURES.locked().insert(key, picture);
+                remember(key, picture);
                 PENDING.locked().remove(key);
                 request_frame();
             }
@@ -64,7 +74,7 @@ pub fn picture(emoji: &str) -> Option<PathBuf> {
     }
 
     if FACE.is_none() {
-        PICTURES.locked().insert(key, None);
+        remember(key, None);
         return None;
     }
 
@@ -74,7 +84,7 @@ pub fn picture(emoji: &str) -> Option<PathBuf> {
 
     let Some(requests) = REQUESTS.as_ref() else {
         PENDING.locked().remove(key);
-        PICTURES.locked().insert(key, None);
+        remember(key, None);
         return None;
     };
 
@@ -85,7 +95,7 @@ pub fn picture(emoji: &str) -> Option<PathBuf> {
         }
         Err(TrySendError::Disconnected(_)) => {
             PENDING.locked().remove(key);
-            PICTURES.locked().insert(key, None);
+            remember(key, None);
         }
     }
 

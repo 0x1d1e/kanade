@@ -10,7 +10,7 @@ use crate::graphics::image::Bitmap;
  * icon shrunk into a small slot still looks smooth; colors are premultiplied,
  * which keeps soft edges from picking up dark fringes when they blend
  */
-pub fn upload(device: &Device, queue: &Queue, image: &Bitmap) -> Texture {
+pub fn upload(device: &Device, queue: &Queue, image: &Bitmap, mipmaps: bool) -> Texture {
     let mut levels = vec![premultiplied(image)];
 
     let mut width = image.width();
@@ -18,16 +18,18 @@ pub fn upload(device: &Device, queue: &Queue, image: &Bitmap) -> Texture {
 
     let mut sizes = vec![(width, height)];
 
-    while width > 1 || height > 1 {
-        let last = levels.last().expect("failed to find the last image size");
+    if mipmaps {
+        while width > 1 || height > 1 {
+            let last = levels.last().expect("failed to find the last image size");
 
-        let smaller = halve(last, width, height);
+            let smaller = halve(last, width, height);
 
-        width = (width / 2).max(1);
-        height = (height / 2).max(1);
+            width = (width / 2).max(1);
+            height = (height / 2).max(1);
 
-        levels.push(smaller);
-        sizes.push((width, height));
+            levels.push(smaller);
+            sizes.push((width, height));
+        }
     }
 
     let texture = device.create_texture(&TextureDescriptor {

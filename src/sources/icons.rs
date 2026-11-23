@@ -19,6 +19,9 @@ use crate::theme;
 // how deep an item's own folder is searched: a theme in it, like hicolor/22x22/apps
 const DEPTH: usize = 3;
 
+const FOUND_LIMIT: usize = 1024;
+const MADE_LIMIT: usize = 512;
+
 // what each name was found as, by the item's own folder
 type Found = HashMap<(String, Option<PathBuf>), Option<PathBuf>>;
 
@@ -53,7 +56,11 @@ pub fn find(name: &str, own: Option<&Path>) -> Option<PathBuf> {
 
     let found = look(name, own);
 
-    FOUND.locked().insert(key, found.clone());
+    let mut cache = FOUND.locked();
+    if cache.len() >= FOUND_LIMIT && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, found.clone());
 
     found
 }
@@ -122,11 +129,21 @@ pub fn inked(path: &Path) -> PathBuf {
         LazyLock::new(Mutex::default);
 
     let ink = theme::island().on_surface.hex();
+    let key = (path.to_path_buf(), ink.clone());
 
-    MADE.locked()
-        .entry((path.to_path_buf(), ink.clone()))
-        .or_insert_with(|| ink_file(path, &ink))
-        .clone()
+    if let Some(made) = MADE.locked().get(&key) {
+        return made.clone();
+    }
+
+    let made = ink_file(path, &ink);
+
+    let mut cache = MADE.locked();
+    if cache.len() >= MADE_LIMIT && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, made.clone());
+
+    made
 }
 
 fn ink_file(path: &Path, ink: &str) -> PathBuf {

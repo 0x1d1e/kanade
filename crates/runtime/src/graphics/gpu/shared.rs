@@ -22,7 +22,7 @@ pub struct Shared {
     pub adapter: Adapter,
     pub device: Device,
     pub queue: Queue,
-    pub vello: Rc<RefCell<vello::Renderer>>,
+    pub vello: Rc<RefCell<Option<vello::Renderer>>>,
 
     // how many times vello dropped its image atlas, which every window's images were in
     pub atlas_drops: Rc<Cell<u64>>,
@@ -60,16 +60,21 @@ pub(crate) fn release_pool() {
         return;
     };
 
-    let vello =
-        vello::Renderer::new(&shared.device, renderer_options()).expect("failed to start vello");
+    let mut replaced = false;
+    if let Some(vello) = shared.vello.borrow_mut().as_mut() {
+        *vello = vello::Renderer::new(&shared.device, renderer_options())
+            .expect("failed to start vello");
+        replaced = true;
+    }
 
-    *shared.vello.borrow_mut() = vello;
     super::flush::release_pool(&shared.device);
 
     // dropping the renderers queues buffer destruction; process it even if no frame follows
     let _ = shared.device.poll(vello::wgpu::PollType::Poll);
 
-    shared.atlas_drops.set(shared.atlas_drops.get() + 1);
+    if replaced {
+        shared.atlas_drops.set(shared.atlas_drops.get() + 1);
+    }
 }
 
 fn renderer_options() -> RendererOptions {
@@ -121,14 +126,11 @@ fn open(surface: &Surface) -> Shared {
         process::exit(1);
     });
 
-    // area anti-aliasing matches how edges looked with the cpu renderer
-    let vello = vello::Renderer::new(&device, renderer_options()).expect("failed to start vello");
-
     Shared {
         adapter,
         device,
         queue,
-        vello: Rc::new(RefCell::new(vello)),
+        vello: Rc::new(RefCell::new(None)),
         atlas_drops: Rc::new(Cell::new(0)),
     }
 }

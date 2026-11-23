@@ -1092,6 +1092,76 @@ fn read(hour: c_int, minute: c_int, hours: Hours) -> String {
     }
 }
 
+const SOFTWARE_VK_ICDS: &str = "*lvp*,*lavapipe*,*llvmpipe*,*swrast*,*swiftshader*";
+const HYBRID_NVIDIA_VK_ICDS: &str = "*nvidia*,*lvp*,*lavapipe*,*llvmpipe*,*swrast*,*swiftshader*";
+
+/// Excludes software Vulkan ICDs (and the secondary NVIDIA ICD on hybrid Intel/AMD-primary systems)
+/// unless the caller already configured Vulkan loader driver selection.
+pub fn disable_unused_vulkan_icds() {
+    if [
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+        "VK_LOADER_DRIVERS_SELECT",
+        "VK_LOADER_DRIVERS_DISABLE",
+    ]
+    .iter()
+    .any(|var| std::env::var_os(var).is_some())
+    {
+        return;
+    }
+
+    let devices = drm_devices();
+    let value = select_disabled_vulkan_drivers(&devices);
+
+    // SAFETY: called single-threaded from main() before limit_allocator() spawns any threads.
+    unsafe { std::env::set_var("VK_LOADER_DRIVERS_DISABLE", value) };
+}
+
+fn select_disabled_vulkan_drivers(devices: &[(u32, Option<u8>)]) -> &'static str {
+    let has_igpu_boot = devices
+        .iter()
+        .any(|&(vendor, boot_vga)| (vendor == 0x8086 || vendor == 0x1002) && boot_vga == Some(1));
+    let has_secondary_nvidia = devices
+        .iter()
+        .any(|&(vendor, boot_vga)| vendor == 0x10de && boot_vga != Some(1));
+
+    if has_igpu_boot && has_secondary_nvidia {
+        HYBRID_NVIDIA_VK_ICDS
+    } else {
+        SOFTWARE_VK_ICDS
+    }
+}
+
+fn drm_devices() -> Vec<(u32, Option<u8>)> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return Vec::new();
+    };
+
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name.strip_prefix("card").is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+        })
+        .filter_map(|entry| {
+            let device = entry.path().join("device");
+            let vendor_raw = std::fs::read_to_string(device.join("vendor")).ok()?;
+            let vendor_trimmed = vendor_raw.trim();
+            let vendor_hex = vendor_trimmed
+                .strip_prefix("0x")
+                .or_else(|| vendor_trimmed.strip_prefix("0X"))?;
+            let vendor = u32::from_str_radix(vendor_hex, 16).ok()?;
+            let boot_vga = std::fs::read_to_string(device.join("boot_vga"))
+                .ok()
+                .and_then(|value| value.trim().parse::<u8>().ok());
+            Some((vendor, boot_vga))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1347,5 +1417,34 @@ mod tests {
             PAM_CONV_ERR
         );
         assert!(response.is_null());
+    }
+
+    #[test]
+    fn vulkan_icd_filter_excludes_nvidia_only_on_hybrid_igpu_primary_systems() {
+        assert_eq!(
+            select_disabled_vulkan_drivers(&[(0x8086, Some(1)), (0x10de, Some(0))]),
+            HYBRID_NVIDIA_VK_ICDS
+        );
+        assert_eq!(
+            select_disabled_vulkan_drivers(&[(0x1002, Some(1)), (0x10de, None)]),
+            HYBRID_NVIDIA_VK_ICDS
+        );
+        assert_eq!(
+            select_disabled_vulkan_drivers(&[(0x10de, Some(0))]),
+            SOFTWARE_VK_ICDS
+        );
+        assert_eq!(
+            select_disabled_vulkan_drivers(&[(0x10de, Some(1))]),
+            SOFTWARE_VK_ICDS
+        );
+        assert_eq!(
+            select_disabled_vulkan_drivers(&[(0x10de, Some(1)), (0x8086, Some(0))]),
+            SOFTWARE_VK_ICDS
+        );
+        assert_eq!(
+            select_disabled_vulkan_drivers(&[(0x8086, Some(1))]),
+            SOFTWARE_VK_ICDS
+        );
+        assert_eq!(select_disabled_vulkan_drivers(&[]), SOFTWARE_VK_ICDS);
     }
 }

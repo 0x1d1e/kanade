@@ -84,7 +84,7 @@ impl Quads {
         });
 
         let empty = Bitmap::empty();
-        let empty = picture::upload(device, queue, &empty);
+        let empty = picture::upload(device, queue, &empty, false);
 
         let blank = picture_group(device, &picture_inputs, &empty, &sampler);
 

@@ -113,13 +113,20 @@ impl Quads {
         clips: Clips,
     ) {
         let key = std::ptr::from_ref(image) as usize;
+        let mipmaps =
+            area.width.abs() < image.width() as f32 || area.height.abs() < image.height() as f32;
 
-        if !self.pictures.contains_key(&key) {
-            let texture = picture::upload(device, queue, image);
+        let needs_upload = match self.pictures.get(&key) {
+            Some((has_mipmaps, _)) => mipmaps && !has_mipmaps,
+            None => true,
+        };
+
+        if needs_upload {
+            let texture = picture::upload(device, queue, image, mipmaps);
 
             let group = picture_group(device, &self.picture_inputs, &texture, &self.sampler);
 
-            self.pictures.insert(key, group);
+            self.pictures.insert(key, (mipmaps, group));
         }
 
         let corners = [0.0, 0.0, 1.0, 1.0];

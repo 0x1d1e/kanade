@@ -215,6 +215,8 @@ pub(crate) enum Icon {
 // the icons drawn so far, by what tells their pixels apart, and the svg each was written to
 type Drawn = HashMap<(Icon, bool, [u8; 4]), PathBuf>;
 
+const DRAWN_LIMIT: usize = 256;
+
 static DRAWN: LazyLock<Mutex<Drawn>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 impl Icon {
@@ -260,13 +262,19 @@ impl Icon {
         let ink = [ink.red(), ink.green(), ink.blue(), ink.alpha()];
         let key = (self.drawn_as(), crossed, ink);
 
+        if let Some(path) = DRAWN.locked().get(&key) {
+            return (path.clone(), pixels);
+        }
+
+        let path = raster::write("icons", "svg", key.0.svg(crossed, ink).as_bytes());
+
         let mut drawn = DRAWN.locked();
+        if drawn.len() >= DRAWN_LIMIT && !drawn.contains_key(&key) {
+            drawn.clear();
+        }
+        drawn.insert(key, path.clone());
 
-        let path = drawn
-            .entry(key)
-            .or_insert_with(|| raster::write("icons", "svg", key.0.svg(crossed, ink).as_bytes()));
-
-        (path.clone(), pixels)
+        (path, pixels)
     }
 
     // one icon for every Speaker level that draws the same waves

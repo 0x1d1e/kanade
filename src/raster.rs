@@ -9,13 +9,17 @@ use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, Once};
+use std::time::Duration;
 
 use kanade_runtime::MutexExt;
 
 // numbers each write, so two threads writing the same file never share its partial one
 static WRITES: AtomicU64 = AtomicU64::new(0);
+
+// how old a partial raster write must be to have been left by a shell that ended writing it
+const STALE_PART: Duration = Duration::from_secs(10);
 
 // the most a stored deflate block holds
 const BLOCK: usize = 65_535;
@@ -41,6 +45,9 @@ pub(crate) fn write(kind: &str, extension: &str, contents: &[u8]) -> PathBuf {
 
 // whether it was written
 fn store(path: &Path, contents: &[u8]) -> bool {
+    static SWEPT: Once = Once::new();
+    SWEPT.call_once(sweep_stale_parts);
+
     let write = WRITES.fetch_add(1, Ordering::Relaxed);
     let partial = path.with_extension(format!("{}.{write}.part", process::id()));
 
@@ -77,6 +84,27 @@ fn store(path: &Path, contents: &[u8]) -> bool {
     }
 
     written.is_ok()
+}
+
+fn sweep_stale_parts() {
+    let root = folder();
+    for kind in ["icons", "emoji", "tray"] {
+        for entry in fs::read_dir(root.join(kind))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let path = entry.path();
+            let is_part = path.extension().is_some_and(|ext| ext == "part");
+            let is_stale = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age > STALE_PART));
+            if is_part && is_stale {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
 }
 
 #[cfg(not(test))]

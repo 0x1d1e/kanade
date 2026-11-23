@@ -75,6 +75,7 @@ fn main() -> ExitCode {
         return result;
     }
 
+    clock::disable_unused_vulkan_icds();
     kanade_runtime::limit_allocator();
 
     // the first window opens at it; a reload changes it live
