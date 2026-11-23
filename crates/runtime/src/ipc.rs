@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 const MOST: u64 = 24 * 1024 * 1024;
 const PATIENCE: Duration = Duration::from_secs(2);
 
-// Fixed writers and a short queue keep non-reading clients from growing threads or memory.
+// Bounded lazy writers and a short queue keep non-reading clients from growing threads or memory.
 const REPLY_WRITERS: usize = 4;
 const PENDING_REPLIES: usize = 16;
+const REPLY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct IpcCall {
     pub(crate) name: String,
@@ -69,63 +70,127 @@ impl IpcReply {
     }
 }
 
+struct ReplyState {
+    pending: VecDeque<(UnixStream, String)>,
+    total: usize,
+    idle: usize,
+}
+
 struct ReplyQueue {
-    pending: Mutex<VecDeque<(UnixStream, String)>>,
+    state: Mutex<ReplyState>,
     ready: Condvar,
 }
 
-impl ReplyQueue {
-    fn enqueue(&self, reply: (UnixStream, String)) -> Result<(), (UnixStream, String)> {
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if pending.len() == PENDING_REPLIES {
-            return Err(reply);
-        }
-        pending.push_back(reply);
-        self.ready.notify_one();
-        Ok(())
-    }
+struct WorkerPanicGuard<'a> {
+    queue: &'a ReplyQueue,
+    exited_cleanly: bool,
+}
 
-    fn take(&self) -> (UnixStream, String) {
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        loop {
-            if let Some(reply) = pending.pop_front() {
-                return reply;
-            }
-            pending = self
-                .ready
-                .wait(pending)
+impl Drop for WorkerPanicGuard<'_> {
+    fn drop(&mut self) {
+        if !self.exited_cleanly {
+            let mut state = self
+                .queue
+                .state
+                .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            state.total = state.total.saturating_sub(1);
         }
     }
 }
 
-static REPLIES: LazyLock<Arc<ReplyQueue>> = LazyLock::new(|| {
-    let queue = Arc::new(ReplyQueue {
-        pending: Mutex::new(VecDeque::with_capacity(PENDING_REPLIES)),
-        ready: Condvar::new(),
-    });
-
-    for _ in 0..REPLY_WRITERS {
-        let queue = Arc::clone(&queue);
-        thread::Builder::new()
-            .name(String::from("kanade-ipc-reply"))
-            .spawn(move || {
-                loop {
-                    let (stream, reply) = queue.take();
-                    let _ = catch_unwind(AssertUnwindSafe(|| written(stream, &reply)));
-                }
-            })
-            .expect("failed to start ipc reply worker");
+impl ReplyQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ReplyState {
+                pending: VecDeque::with_capacity(PENDING_REPLIES),
+                total: 0,
+                idle: 0,
+            }),
+            ready: Condvar::new(),
+        })
     }
 
-    queue
-});
+    fn enqueue(self: &Arc<Self>, reply: (UnixStream, String)) -> Result<(), (UnixStream, String)> {
+        self.enqueue_with(reply, REPLY_IDLE_TIMEOUT)
+    }
+
+    fn enqueue_with(
+        self: &Arc<Self>,
+        reply: (UnixStream, String),
+        idle_timeout: Duration,
+    ) -> Result<(), (UnixStream, String)> {
+        let should_spawn = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if state.pending.len() == PENDING_REPLIES {
+                return Err(reply);
+            }
+            state.pending.push_back(reply);
+            let spawn = state.idle == 0 && state.total < REPLY_WRITERS;
+            if spawn {
+                state.total += 1;
+            }
+            self.ready.notify_one();
+            spawn
+        };
+
+        if should_spawn {
+            let queue = Arc::clone(self);
+            if thread::Builder::new()
+                .name(String::from("kanade-ipc-reply"))
+                .spawn(move || queue.work(idle_timeout))
+                .is_err()
+            {
+                let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                state.total = state.total.saturating_sub(1);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn work(&self, idle_timeout: Duration) {
+        let mut guard = WorkerPanicGuard {
+            queue: self,
+            exited_cleanly: false,
+        };
+
+        while let Some((stream, reply)) = self.take(idle_timeout) {
+            let _ = catch_unwind(AssertUnwindSafe(|| written(stream, &reply)));
+        }
+
+        guard.exited_cleanly = true;
+    }
+
+    fn take(&self, idle_timeout: Duration) -> Option<(UnixStream, String)> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        loop {
+            if let Some(reply) = state.pending.pop_front() {
+                return Some(reply);
+            }
+
+            state.idle += 1;
+            let (mut returned, wait) = self
+                .ready
+                .wait_timeout_while(state, idle_timeout, |state| state.pending.is_empty())
+                .unwrap_or_else(|error| error.into_inner());
+            returned.idle -= 1;
+            state = returned;
+
+            if let Some(reply) = state.pending.pop_front() {
+                return Some(reply);
+            }
+
+            if wait.timed_out() {
+                // Decrement under the same lock so enqueue() never misses spawning for new work.
+                state.total -= 1;
+                return None;
+            }
+        }
+    }
+}
+
+static REPLIES: LazyLock<Arc<ReplyQueue>> = LazyLock::new(ReplyQueue::new);
 
 // the answer, given up on once the caller has stopped reading it
 fn written(mut stream: UnixStream, reply: &str) {
@@ -348,5 +413,36 @@ mod reply_tests {
         reading.read_to_string(&mut answer).unwrap();
 
         assert_eq!(answer, "done\n");
+    }
+
+    #[test]
+    fn lazy_pool_starts_empty_and_retires_idle_workers() {
+        let queue = ReplyQueue::new();
+        assert_eq!(queue.state.lock().unwrap().total, 0);
+
+        let (writing, mut reading) = UnixStream::pair().unwrap();
+        queue
+            .enqueue_with((writing, String::from("ok")), Duration::from_millis(20))
+            .unwrap();
+
+        let mut answer = String::new();
+        reading.read_to_string(&mut answer).unwrap();
+        assert_eq!(answer, "ok");
+
+        // Wait briefly past the 20 ms idle timeout for the worker to retire cleanly.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while queue.state.lock().unwrap().total > 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(queue.state.lock().unwrap().total, 0);
+
+        // New work spawns a fresh worker cleanly after retirement.
+        let (writing, mut reading) = UnixStream::pair().unwrap();
+        queue
+            .enqueue_with((writing, String::from("again")), Duration::from_millis(20))
+            .unwrap();
+        answer.clear();
+        reading.read_to_string(&mut answer).unwrap();
+        assert_eq!(answer, "again");
     }
 }

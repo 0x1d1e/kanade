@@ -35,7 +35,16 @@ fn replies() -> bool {
     modules::on("banners")
 }
 
+struct WakeOnExit;
+
+impl Drop for WakeOnExit {
+    fn drop(&mut self) {
+        super::super::wake();
+    }
+}
+
 pub fn run() {
+    let _wake_on_exit = WakeOnExit;
     image_hint::sweep();
 
     let bus = Bus::session();
@@ -56,6 +65,7 @@ pub fn run() {
                 }
                 ever_owned |= attached;
                 Notifications::write().running = attached;
+                super::super::wake();
             }
             MethodEvent::Method(method) if attached => answer(&method),
             MethodEvent::Method(_) => {}
@@ -158,6 +168,7 @@ fn notify(method: &Method) {
     let replaces_id = replaces_id.number() as u32;
 
     let id = Notifications::write().add(notification, replaces_id);
+    super::super::wake();
 
     method.reply(&[Argument::from(id)]);
 }
@@ -226,6 +237,7 @@ fn close(method: &Method) {
 
     if let Some(id) = id {
         Notifications::write().close(id, Reason::Closed);
+        super::super::wake();
     }
 
     method.reply(&[]);

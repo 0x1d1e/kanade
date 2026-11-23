@@ -59,6 +59,9 @@ pub fn follow() {
 
     for event in &mut signals {
         match event {
+            SignalEvent::Disconnected => {
+                owner = None;
+            }
             SignalEvent::Reconnected => {
                 // Reread even when the portal emits no signal after reconnection.
                 owner = None;

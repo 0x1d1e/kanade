@@ -279,16 +279,10 @@ pub const ALL: &[Module] = &[
         requires: &[CORE],
         optional: &["session"],
         warns: None,
-        needs: &[
-            Need {
-                on: Provider::Program(battery::POWER.program),
-                without: POLLS,
-            },
-            Need {
-                on: Provider::SystemService(osd::UPOWER),
-                without: "no charge limit",
-            },
-        ],
+        needs: &[Need {
+            on: Provider::SystemService(osd::UPOWER),
+            without: "no charge limit",
+        }],
         settings: config::BATTERY,
         hooks: Hooks::NONE,
         verbs: &[Verb {
@@ -526,10 +520,6 @@ pub const ALL: &[Module] = &[
                 without: POLLS,
             },
             Need {
-                on: Provider::Program(osd::BACKLIGHT.program),
-                without: POLLS,
-            },
-            Need {
                 on: Provider::Keyboards,
                 without: "a level key at its limit and Caps Lock and Num Lock show nothing",
             },
@@ -591,16 +581,10 @@ pub const ALL: &[Module] = &[
         requires: &[CORE],
         optional: &["live"],
         warns: None,
-        needs: &[
-            Need {
-                on: Provider::SessionName(notifications::NAME),
-                without: "no notifications arrive",
-            },
-            Need {
-                on: Provider::Program(notifications::BUS.program),
-                without: POLLS,
-            },
-        ],
+        needs: &[Need {
+            on: Provider::SessionName(notifications::NAME),
+            without: "no notifications arrive",
+        }],
         settings: config::NOTIFICATIONS,
         // Do Not Disturb only quiets notifications, so it goes with them; opening their Surface is
         // `notification-surface`'s

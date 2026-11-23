@@ -18,6 +18,7 @@ use std::{env, fs};
 
 use kanade_runtime::MutexExt;
 
+use super::uevent;
 use crate::backoff::Backoff;
 use crate::{clock, supervise};
 
@@ -575,7 +576,7 @@ impl Pace {
     }
 }
 
-enum Message {
+pub(super) enum Message {
     Announced,
 
     // an announcer started, so it may have missed a change while it was down
@@ -584,13 +585,14 @@ enum Message {
     Down,
 }
 
-// what wakes one source: its announcers, each on its own thread, stopped once it is dropped
+// what wakes one source: its announcers and uevent subscriptions, stopped once it is dropped
 pub struct Wakes {
     pace: Pace,
     messages: Receiver<Message>,
 
     // so a source that restarts does not leave its old announcers running for nobody
     stops: Vec<Stop>,
+    _uevents: Vec<uevent::Subscription>,
 
     // announcers not running; down until they first start
     down: usize,
@@ -599,35 +601,12 @@ pub struct Wakes {
     settling: Instant,
 }
 
-/*
- * wakes a source for a change its announcers do not carry, like one made in this process: it reads
- * again as if announced
- */
-#[derive(Clone)]
-pub struct Waker(Sender<Message>);
-
-impl Waker {
-    pub fn wake(&self) {
-        drop(self.0.send(Message::Announced));
-    }
-}
-
 impl Wakes {
-    pub fn new(pace: Pace, announcers: Vec<Announcer>) -> Wakes {
-        Wakes::start(pace, announcers).0
-    }
-
-    // as `new`, with a `Waker` for the source's other changes
-    pub fn woken(pace: Pace, announcers: Vec<Announcer>) -> (Wakes, Waker) {
-        let (wakes, send) = Wakes::start(pace, announcers);
-
-        (wakes, Waker(send))
-    }
-
-    fn start(pace: Pace, announcers: Vec<Announcer>) -> (Wakes, Sender<Message>) {
+    pub fn watch(pace: Pace, announcers: Vec<Announcer>, uevents: &[&'static str]) -> Wakes {
         let (send, messages) = mpsc::channel();
-        let down = announcers.len();
+        let down = announcers.len() + uevents.len();
         let mut stops = Vec::new();
+        let mut subscriptions = Vec::with_capacity(uevents.len());
 
         for announcer in announcers {
             let send = send.clone();
@@ -639,15 +618,18 @@ impl Wakes {
             });
         }
 
-        let wakes = Wakes {
+        for &subsystem in uevents {
+            subscriptions.push(uevent::subscribe(subsystem, send.clone()));
+        }
+
+        Wakes {
             pace,
             messages,
             stops,
+            _uevents: subscriptions,
             down,
             settling: Instant::now() + pace.settle,
-        };
-
-        (wakes, send)
+        }
     }
 
     /*

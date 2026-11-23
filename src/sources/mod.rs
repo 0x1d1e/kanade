@@ -64,6 +64,7 @@ pub mod subscriptions;
 pub mod system;
 pub mod timer;
 pub mod tray;
+pub mod uevent;
 pub mod umbriel;
 pub mod wake;
 pub mod wallpaper;

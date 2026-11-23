@@ -2,6 +2,8 @@
 
 Status: accepted (Phase 6, #40). Answers the plan §3 "revisit if profiling shows cost" row and the §11 idle wakeup risk.
 
+> Note (runtime migration): `dbus-monitor` and the two `udevadm` subprocesses were later replaced in-process by direct notification wakes (`notifications::wake`) and a single `NETLINK_KOBJECT_UEVENT` socket listener (`src/sources/uevent.rs`); `pactl subscribe` remains for PulseAudio/PipeWire.
+
 ## Context
 
 Amane has no subscription between services, so a source that reads `Audio`, `Brightness`, `Notifications` or `Battery` must read again to learn of a change. Before this ADR they polled: the Transient source every 80 ms, notifications every 100 ms, battery every 1 s. A read that found nothing new posted nothing, so `AMANE_FRAMES=1` stayed silent, but the threads still woke the CPU.

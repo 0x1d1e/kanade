@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once, mpsc};
 use std::{iter, mem, thread};
 
-use crate::bus::{Argument, Bus, SignalEvent, Value};
+use zbus::{MatchRule, message::Type};
+
+use crate::bus::{Argument, Bus, SignalEvent, SignalGuard, Value};
 use crate::hooks::{self, Event};
 use kanade_runtime::MutexExt;
 use kanade_runtime::service::Service;
@@ -261,8 +263,9 @@ fn heard(watch: Watch, sender: &str, path: &str, arguments: &[Value]) -> Option<
     let number = |index: usize| arguments.get(index).map(Value::number);
     let first = arguments.first().map_or("", Value::text);
 
-    // a name's owner before the change, none when it is just taken
+    // a name's owner before and after the change, empty when newly taken or released
     let old = arguments.get(1).map_or("", Value::text);
+    let new = arguments.get(2).map_or("", Value::text);
 
     let (owner, change) = match watch {
         Watch::Device => (
@@ -274,9 +277,9 @@ fn heard(watch: Watch, sender: &str, path: &str, arguments: &[Value]) -> Option<
         Watch::Removed if first.starts_with(network::ROOT) && sender == network_owner() => {
             (sender, wifi::Change::Removed(first.into()))
         }
-        // NetworkManager stopping, replaced, or starting: the owner is asked again next time
+        // NetworkManager stopping, replaced, or starting: cache the new owner without hitting Bus
         Watch::Owner if sender == BUS && first == network::NAME => {
-            *OWNER.locked() = None;
+            *OWNER.locked() = Some(new.to_owned());
 
             if old.is_empty() {
                 return None;
@@ -329,12 +332,6 @@ impl Daemons {
     }
 }
 
-// what a watch sends: a daemon to ask again, or that the bus came back
-enum Change {
-    Daemon(Daemon),
-    Reconnected,
-}
-
 static SPAWNED: Once = Once::new();
 
 // called by each of the three Modules that is on; the first call starts the one watcher for all
@@ -353,70 +350,38 @@ pub fn spawn() {
 // runs on its own thread for good, or until the system bus goes away
 fn follow(daemons: Daemons) {
     /*
-     * signals queue up to 64 while unread, and a full queue stops the bus reading anything, replies
-     * included: a read made while a burst arrives, as switching networks sends, would wait for
-     * good. So each watch has a thread that only sorts its signals, and never calls
+     * Shared bus callbacks only push raw signal events into `changed`, never calling `Bus` or
+     * touching `OWNER`, so the system thread handles routing, owner lookups, and daemon reads
+     * without stalling the shared system bus reader.
      */
     let (sender, changed) = mpsc::channel();
+    let mut _guards: Vec<SignalGuard> = Vec::new();
 
     for watch in Watch::ALL
         .into_iter()
         .filter(|&watch| daemons.watches(watch))
     {
         let (interface, name) = watch.signal();
+        let notify_lifecycle = matches!(watch, Watch::Owner);
+        let mut builder = MatchRule::builder().msg_type(Type::Signal);
+        if notify_lifecycle {
+            builder = builder.path(BUS_PATH).expect("valid DBus path");
+        }
+        let rule = builder
+            .interface(interface)
+            .expect("valid DBus interface")
+            .member(name)
+            .expect("valid DBus signal")
+            .build();
 
-        // subscribed before the first read, so no change falls between them
-        let mut signals: Box<dyn Iterator<Item = SignalEvent> + Send> =
-            if matches!(watch, Watch::Owner) {
-                Box::new(Bus::system().signals_from_with_reconnect(BUS_PATH, interface, name))
-            } else {
-                Box::new(
-                    Bus::system()
-                        .signals(interface, name)
-                        .map(SignalEvent::Signal),
-                )
-            };
         let sender = sender.clone();
-
-        // a restart goes on with the same subscription, so no signal is lost to it
-        supervise::spawn("system bus watch", move || {
-            for event in signals.by_ref() {
-                let signal = match event {
-                    SignalEvent::Reconnected => {
-                        // a new bus: the unique name cached from the old one is stale
-                        *OWNER.locked() = None;
-                        if sender.send(Change::Reconnected).is_err() {
-                            return;
-                        }
-                        continue;
-                    }
-                    SignalEvent::Signal(signal) => signal,
-                };
-
-                if daemons.network
-                    && let Some(heard) =
-                        heard(watch, signal.sender(), signal.path(), signal.arguments())
-                {
-                    wifi::hear(heard);
-                }
-
-                // the Wi-Fi device and its access points say much, heard only while the
-                // sub-surface shows
-                let Some(daemon) = route(watch, signal.sender(), signal.path(), signal.arguments())
-                    .filter(|&daemon| daemons.follows(daemon))
-                    .filter(|&daemon| daemon != Daemon::Wifi || wifi::wanted())
-                else {
-                    continue;
-                };
-
-                if sender.send(Change::Daemon(daemon)).is_err() {
-                    return;
-                }
-            }
-        });
+        _guards.push(
+            Bus::system().watch_signals(rule, notify_lifecycle, move |event| {
+                sender.send((watch, event)).is_ok()
+            }),
+        );
     }
 
-    // once every watch has ended, so has the bus
     drop(sender);
 
     let mut first = true;
@@ -441,25 +406,49 @@ fn follow(daemons: Daemons) {
         }
 
         while let Ok(first) = changed.recv() {
-            // A reconnect refreshes every followed daemon, plus Wi-Fi only while its Surface shows.
-            let batch = iter::once(first)
-                .chain(changed.try_iter())
-                .collect::<Vec<_>>();
-            if batch
-                .iter()
-                .any(|change| matches!(change, Change::Reconnected))
-            {
+            let mut reconnected = false;
+            let mut refresh_daemons = Vec::new();
+
+            for (watch, event) in iter::once(first).chain(changed.try_iter()) {
+                let signal = match event {
+                    SignalEvent::Disconnected => {
+                        *OWNER.locked() = None;
+                        continue;
+                    }
+                    SignalEvent::Reconnected => {
+                        // a new bus: the unique name cached from the old one is stale
+                        *OWNER.locked() = None;
+                        reconnected = true;
+                        continue;
+                    }
+                    SignalEvent::Signal(signal) => signal,
+                };
+
+                if daemons.network
+                    && let Some(heard) =
+                        heard(watch, signal.sender(), signal.path(), signal.arguments())
+                {
+                    wifi::hear(heard);
+                }
+
+                // the Wi-Fi device and its access points say much, heard only while the
+                // sub-surface shows
+                let Some(daemon) = route(watch, signal.sender(), signal.path(), signal.arguments())
+                    .filter(|&daemon| daemons.follows(daemon))
+                    .filter(|&daemon| daemon != Daemon::Wifi || wifi::wanted())
+                else {
+                    continue;
+                };
+
+                if !refresh_daemons.contains(&daemon) {
+                    refresh_daemons.push(daemon);
+                }
+            }
+
+            if reconnected {
                 refresh_all(daemons.followed());
-            } else {
-                refresh_all(
-                    batch
-                        .into_iter()
-                        .filter_map(|change| match change {
-                            Change::Daemon(daemon) => Some(daemon),
-                            Change::Reconnected => None,
-                        })
-                        .collect(),
-                );
+            } else if !refresh_daemons.is_empty() {
+                refresh_all(refresh_daemons);
             }
         }
     });

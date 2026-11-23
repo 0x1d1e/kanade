@@ -58,13 +58,6 @@ pub const PULSE: Announcer = Announcer {
     },
 };
 
-// the kernel announces each change to a backlight, from a hotkey or a tool like brightnessctl
-pub const BACKLIGHT: Announcer = Announcer {
-    program: "udevadm",
-    args: &["monitor", "--kernel", "--subsystem-match=backlight"],
-    announces: |line| line.starts_with("KERNEL["),
-};
-
 // what the OSD shows
 #[derive(Debug, Clone, PartialEq)]
 pub enum Osd {
@@ -326,10 +319,11 @@ impl Reads {
 
     // only the announcers of what it reads, so an off Module starts no helper process
     fn announcers(self) -> Vec<Announcer> {
-        [(self.audio, PULSE), (self.brightness, BACKLIGHT)]
-            .into_iter()
-            .filter_map(|(reads, announcer)| reads.then_some(announcer))
-            .collect()
+        self.audio.then_some(PULSE).into_iter().collect()
+    }
+
+    fn uevents(self) -> Vec<&'static str> {
+        self.brightness.then_some("backlight").into_iter().collect()
     }
 }
 
@@ -580,7 +574,7 @@ fn changes(before: Option<Levels>, now: Levels) -> Vec<Osd> {
 
 // runs on its own thread for good; only while it reads something
 pub fn follow(reads: Reads) {
-    let mut wakes = Wakes::new(PACE, reads.announcers());
+    let mut wakes = Wakes::watch(PACE, reads.announcers(), &reads.uevents());
     let mut last = None;
 
     supervise::run("osd", || {

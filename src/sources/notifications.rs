@@ -23,22 +23,21 @@
 
 use std::collections::HashMap;
 use std::process;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use percent_encoding::percent_decode_str;
 
 use crate::bus::Bus;
 
-use kanade_runtime::service::Service;
+use kanade_runtime::{MutexExt, service::Service};
 
 use super::apps::Apps;
 use super::bus;
 use super::icons;
 use super::live;
 use super::sound::{self, Ring};
-use super::wake::{Announcer, Pace, Waker, Wakes};
 use crate::banners::{Banner, Banners};
 use crate::config;
 use crate::hooks::{self, Event};
@@ -54,27 +53,7 @@ pub mod timed;
 
 pub use daemon::{Notification, Notifications, Urgency};
 
-const PACE: Pace = Pace {
-    // a Banner shows within this of arriving
-    poll: Duration::from_millis(100),
-
-    // the daemon takes in a notification on its own thread, maybe after the bus carried it
-    settle: Duration::from_secs(1),
-
-    idle: None,
-};
-
-// the bus carries each notification arriving, closed by its sender, or closed by Kanade, which
-// is every change to the daemon's list
-pub const BUS: Announcer = Announcer {
-    program: "dbus-monitor",
-    args: &[
-        "--session",
-        "--profile",
-        "interface='org.freedesktop.Notifications'",
-    ],
-    announces,
-};
+const STARTING_POLL: Duration = Duration::from_millis(100);
 
 // the bus name a notification daemon owns
 pub const NAME: &str = "org.freedesktop.Notifications";
@@ -350,23 +329,23 @@ fn app_icon(notification: &Notification) -> Option<String> {
         .map(|file| file.to_string_lossy().into_owned())
 }
 
-/*
- * whether a line of `dbus-monitor --profile` announces a change to the notifications: tab separated
- * type, time, serial, sender, destination, path, interface and member, after a header and the
- * monitor's own NameAcquired and NameLost
- */
-fn announces(line: &str) -> bool {
-    let columns: Vec<&str> = line.split('\t').collect();
-
-    matches!(
-        columns.as_slice(),
-        ["mc" | "sig", _, _, _, _, _, NAME, member]
-            if ["Notify", "CloseNotification", "NotificationClosed"].contains(member)
-    )
+struct WakeSignal {
+    generation: Mutex<u64>,
+    ready: Condvar,
 }
 
-// wakes `follow` for a change of DND, which no announcement on the bus carries
-static WAKER: OnceLock<Waker> = OnceLock::new();
+static WAKE: WakeSignal = WakeSignal {
+    generation: Mutex::new(0),
+    ready: Condvar::new(),
+};
+
+// Wakes `follow` after a change to `Notifications` or DND; increments generation so no wake
+// triggered mid-check is lost.
+pub(super) fn wake() {
+    let mut generation = WAKE.generation.locked();
+    *generation = generation.wrapping_add(1);
+    WAKE.ready.notify_all();
+}
 
 // how many times DND has been set since Kanade started, whether it changed or not
 static DND_REVISION: AtomicU64 = AtomicU64::new(0);
@@ -401,9 +380,7 @@ fn apply(dnd: bool, now: Instant) {
         banners::silence(now);
     }
 
-    if let Some(waker) = WAKER.get() {
-        waker.wake();
-    }
+    wake();
 
     if changed {
         hooks::fire_with(Event::Dnd, if dnd { "on" } else { "off" });
@@ -457,7 +434,6 @@ fn output_covered() -> bool {
 
 // runs on its own thread for good
 pub fn follow() {
-    let (mut wakes, waker) = Wakes::woken(PACE, vec![BUS]);
     let mut before: Vec<Version> = Vec::new();
     let mut daemon = Daemon::Starting;
     let shows_banners = modules::on("banners");
@@ -469,10 +445,9 @@ pub fn follow() {
     // DND as the last read had it, for the read that finds it changed
     let mut seen_dnd = IslandService::read().dnd();
 
-    drop(WAKER.set(waker));
-
     supervise::run("notifications", || {
         loop {
+            let seen = *WAKE.generation.locked();
             let dnd = IslandService::read().dnd();
 
             // the first read starts the daemon
@@ -486,7 +461,6 @@ pub fn follow() {
                 .collect();
 
             let (posted, gone) = changes(&before, &now);
-            let changed = !posted.is_empty() || !gone.is_empty();
 
             // read here, so they are of the same list
             let arrived: Vec<&Notification> = notifications
@@ -678,11 +652,19 @@ pub fn follow() {
                 Notifications::expire(id, version);
             }
 
-            // until the daemon has the bus name, nothing it would announce can arrive; with no bus
-            // at all nothing ever will, so that settles instead of polling
-            let busy = changed || daemon == Daemon::Starting;
             before = now;
-            wakes.wait(busy);
+
+            let generation = WAKE.generation.locked();
+            if *generation == seen {
+                if daemon == Daemon::Starting {
+                    drop(
+                        WAKE.ready
+                            .wait_timeout_while(generation, STARTING_POLL, |g| *g == seen),
+                    );
+                } else {
+                    drop(WAKE.ready.wait_while(generation, |g| *g == seen));
+                }
+            }
         }
     });
 }

@@ -5,27 +5,40 @@
 //! a view shows the empty value.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError, TrySendError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::message::Type;
+use zbus::names::BusName;
 use zbus::zvariant::{ObjectPath, Structure, StructureBuilder, Value as Variant};
-use zbus::{MatchRule, Message};
+use zbus::{MatchRule, Message, OwnedMatchRule};
+
+use crate::supervise;
 
 const RETRY_INITIAL: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(30);
+const DBUS_NAME: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
+const SIGNAL_CHANNEL_CAPACITY: usize = 256;
 
-static SESSION: LazyLock<Manager> = LazyLock::new(|| Manager::new(Connection::session));
-static SYSTEM: LazyLock<Manager> = LazyLock::new(|| Manager::new(Connection::system));
+static SESSION: LazyLock<Manager> =
+    LazyLock::new(|| Manager::new(Connection::session, "session bus"));
+static SYSTEM: LazyLock<Manager> = LazyLock::new(|| Manager::new(Connection::system, "system bus"));
 
 type Connector = fn() -> zbus::Result<Connection>;
+type SignalCallback = Box<dyn FnMut(SignalEvent) -> bool + Send>;
 
 struct Manager {
     connector: Connector,
+    reader_name: &'static str,
     state: Mutex<ManagerState>,
+    reader_once: Once,
+    demuxer: Demuxer,
 }
 
 struct ManagerState {
@@ -35,16 +48,91 @@ struct ManagerState {
     retry_at: Option<Instant>,
 }
 
+struct Demuxer {
+    // Serializes AddMatch / RemoveMatch / GetNameOwner calls without blocking signal matching.
+    match_lock: Mutex<()>,
+    inner: Mutex<DemuxState>,
+    ready_cond: Condvar,
+    has_tracked_owners: AtomicBool,
+}
+
+struct DemuxState {
+    ready: bool,
+    active: Option<(Connection, u64)>,
+    rules: HashMap<OwnedMatchRule, RuleState>,
+    owners: HashMap<String, OwnerEntry>,
+    subscribers: HashMap<u64, Subscriber>,
+    next_id: u64,
+}
+
+struct RuleState {
+    count: usize,
+    added_on: Option<u64>,
+}
+
+struct OwnerEntry {
+    count: usize,
+    owner: Option<String>,
+    owner_rule: OwnedMatchRule,
+}
+
+struct Subscriber {
+    rule: OwnedMatchRule,
+    notify_lifecycle: bool,
+    notified_gen: Option<u64>,
+    slot: Arc<SubscriberSlot>,
+}
+
+struct SubscriberSlot {
+    alive: Arc<AtomicBool>,
+    cb: Mutex<Option<SignalCallback>>,
+}
+
+/// Keeps a [`Bus::watch_signals`] subscription active until dropped.
+pub struct SignalGuard {
+    manager: &'static Manager,
+    id: u64,
+    alive: Arc<AtomicBool>,
+}
+
+impl Drop for SignalGuard {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        self.manager.remove_subscribers(&[self.id]);
+    }
+}
+
+impl Demuxer {
+    fn new() -> Self {
+        Self {
+            match_lock: Mutex::new(()),
+            inner: Mutex::new(DemuxState {
+                ready: false,
+                active: None,
+                rules: HashMap::new(),
+                owners: HashMap::new(),
+                subscribers: HashMap::new(),
+                next_id: 1,
+            }),
+            ready_cond: Condvar::new(),
+            has_tracked_owners: AtomicBool::new(false),
+        }
+    }
+}
+
 impl Manager {
-    fn new(connector: Connector) -> Self {
+    fn new(connector: Connector, reader_name: &'static str) -> Self {
         Self {
             connector,
+            reader_name,
             state: Mutex::new(ManagerState {
                 connection: None,
                 generation: 0,
                 failures: 0,
                 retry_at: None,
             }),
+            reader_once: Once::new(),
+            demuxer: Demuxer::new(),
         }
     }
 
@@ -113,6 +201,600 @@ impl Manager {
         };
         thread::sleep(wait);
     }
+
+    fn ensure_reader(&'static self) {
+        self.reader_once.call_once(|| {
+            supervise::spawn(self.reader_name, move || self.read_signals());
+        });
+
+        let state = self
+            .demuxer
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _state = self
+            .demuxer
+            .ready_cond
+            .wait_while(state, |state| !state.ready)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+
+    fn watch_signals(
+        &'static self,
+        rule: MatchRule<'static>,
+        notify_lifecycle: bool,
+        on_event: SignalCallback,
+    ) -> SignalGuard {
+        self.ensure_reader();
+
+        let owned_rule = OwnedMatchRule::from(rule);
+        let tracked_sender = well_known_tracked_sender(&owned_rule);
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let _match_guard = self
+            .demuxer
+            .match_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let (id, active, need_rule, owner_setup) = {
+            let mut state = self
+                .demuxer
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            let id = state.next_id;
+            state.next_id = state.next_id.wrapping_add(1);
+            let active = state.active.clone();
+            let active_gen = active.as_ref().map(|(_, generation)| *generation);
+
+            state.subscribers.insert(
+                id,
+                Subscriber {
+                    rule: owned_rule.clone(),
+                    notify_lifecycle,
+                    notified_gen: active_gen,
+                    slot: Arc::new(SubscriberSlot {
+                        alive: Arc::clone(&alive),
+                        cb: Mutex::new(Some(on_event)),
+                    }),
+                },
+            );
+
+            let owner_setup = if let Some(wk) = tracked_sender {
+                let first_owner = if let Some(entry) = state.owners.get_mut(&wk) {
+                    entry.count += 1;
+                    None
+                } else {
+                    let owner_rule = name_owner_changed_rule(&wk);
+                    state.owners.insert(
+                        wk.clone(),
+                        OwnerEntry {
+                            count: 1,
+                            owner: None,
+                            owner_rule: owner_rule.clone(),
+                        },
+                    );
+                    self.demuxer
+                        .has_tracked_owners
+                        .store(true, Ordering::Release);
+                    Some((wk, owner_rule))
+                };
+
+                first_owner.map(|(wk, owner_rule)| {
+                    let rule_entry =
+                        state
+                            .rules
+                            .entry(owner_rule.clone())
+                            .or_insert_with(|| RuleState {
+                                count: 0,
+                                added_on: None,
+                            });
+                    rule_entry.count += 1;
+                    let add_owner_rule = active_gen
+                        .filter(|&generation| rule_entry.added_on != Some(generation))
+                        .map(|generation| {
+                            rule_entry.added_on = Some(generation);
+                            owner_rule
+                        });
+                    (wk, add_owner_rule)
+                })
+            } else {
+                None
+            };
+
+            let rule_entry = state
+                .rules
+                .entry(owned_rule.clone())
+                .or_insert_with(|| RuleState {
+                    count: 0,
+                    added_on: None,
+                });
+            rule_entry.count += 1;
+            let need_rule = active_gen
+                .filter(|&generation| rule_entry.added_on != Some(generation))
+                .map(|generation| {
+                    rule_entry.added_on = Some(generation);
+                    owned_rule
+                });
+
+            (id, active, need_rule, owner_setup)
+        };
+
+        if let Some((connection, generation)) = active {
+            if let Some((wk, add_owner_rule)) = owner_setup {
+                if let Some(owner_rule) = add_owner_rule
+                    && connection.is_bus()
+                    && add_match(&connection, &owner_rule).is_err()
+                {
+                    self.disconnected(generation);
+                }
+
+                let resolved = get_name_owner(&connection, &wk);
+                let mut state = self
+                    .demuxer
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state
+                    .active
+                    .as_ref()
+                    .is_some_and(|(_, current)| *current == generation)
+                    && let Some(entry) = state.owners.get_mut(&wk)
+                    && entry.owner.is_none()
+                {
+                    entry.owner = resolved;
+                }
+            }
+
+            if let Some(rule) = need_rule
+                && connection.is_bus()
+                && add_match(&connection, &rule).is_err()
+            {
+                self.disconnected(generation);
+            }
+        }
+
+        SignalGuard {
+            manager: self,
+            id,
+            alive,
+        }
+    }
+
+    fn remove_subscribers(&self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+
+        let _match_guard = self
+            .demuxer
+            .match_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let (active, to_remove) = {
+            let mut state = self
+                .demuxer
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            let active = state.active.clone();
+            let active_gen = active.as_ref().map(|(_, generation)| *generation);
+            let mut to_remove = Vec::new();
+
+            for &id in ids {
+                let Some(subscriber) = state.subscribers.remove(&id) else {
+                    continue;
+                };
+
+                if let Some(rule) = decrement_rule(&mut state.rules, &subscriber.rule, active_gen) {
+                    to_remove.push(rule);
+                }
+
+                if let Some(wk) = well_known_tracked_sender(&subscriber.rule) {
+                    let owner_rule = if let Some(entry) = state.owners.get_mut(&wk) {
+                        entry.count -= 1;
+                        (entry.count == 0).then(|| entry.owner_rule.clone())
+                    } else {
+                        None
+                    };
+
+                    if let Some(owner_rule) = owner_rule {
+                        state.owners.remove(&wk);
+                        self.demuxer
+                            .has_tracked_owners
+                            .store(!state.owners.is_empty(), Ordering::Release);
+                        if let Some(rule) =
+                            decrement_rule(&mut state.rules, &owner_rule, active_gen)
+                        {
+                            to_remove.push(rule);
+                        }
+                    }
+                }
+            }
+
+            (active, to_remove)
+        };
+
+        if let Some((connection, generation)) = active
+            && connection.is_bus()
+        {
+            for rule in to_remove {
+                if remove_match(&connection, &rule).is_err() && connection.is_closed() {
+                    self.disconnected(generation);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn read_signals(&self) {
+        // Clear any stale reader state if a panic restarted the reader loop.
+        self.clear_active_session();
+
+        loop {
+            let Some((connection, generation)) = self.connection() else {
+                self.mark_ready();
+                self.wait_for_retry();
+                continue;
+            };
+
+            // Create the unfiltered iterator BEFORE issuing AddMatch so no signal falls between.
+            let mut messages = MessageIterator::from(&connection);
+
+            let add_failed = {
+                let _match_guard = self
+                    .demuxer
+                    .match_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+                let (to_add, owners_to_resolve) = {
+                    let mut state = self
+                        .demuxer
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+                    state.active = Some((connection.clone(), generation));
+                    let mut to_add = Vec::new();
+                    for (rule, entry) in &mut state.rules {
+                        if entry.added_on != Some(generation) {
+                            entry.added_on = Some(generation);
+                            to_add.push(rule.clone());
+                        }
+                    }
+                    let owners_to_resolve: Vec<String> = state.owners.keys().cloned().collect();
+                    state.ready = true;
+                    self.demuxer.ready_cond.notify_all();
+                    (to_add, owners_to_resolve)
+                };
+
+                let mut failed = false;
+                if connection.is_bus() {
+                    for rule in &to_add {
+                        if add_match(&connection, rule).is_err() {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+
+                if !failed && !owners_to_resolve.is_empty() {
+                    for wk in owners_to_resolve {
+                        let resolved = get_name_owner(&connection, &wk);
+                        let mut state = self
+                            .demuxer
+                            .inner
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if state
+                            .active
+                            .as_ref()
+                            .is_some_and(|(_, current)| *current == generation)
+                            && let Some(entry) = state.owners.get_mut(&wk)
+                        {
+                            entry.owner = resolved;
+                        }
+                    }
+                }
+
+                failed
+            };
+
+            if add_failed {
+                drop(messages);
+                self.disconnected(generation);
+                self.clear_active_session();
+                self.wait_for_retry();
+                continue;
+            }
+
+            let reconnect_targets: Vec<(u64, Arc<SubscriberSlot>)> = {
+                let mut state = self
+                    .demuxer
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state
+                    .subscribers
+                    .iter_mut()
+                    .filter(|(_, sub)| sub.notify_lifecycle && sub.notified_gen != Some(generation))
+                    .map(|(&id, sub)| {
+                        sub.notified_gen = Some(generation);
+                        (id, Arc::clone(&sub.slot))
+                    })
+                    .collect()
+            };
+            self.dispatch_event(&reconnect_targets, || SignalEvent::Reconnected);
+
+            let mut matched = Vec::new();
+            for item in &mut messages {
+                let Ok(message) = item else {
+                    break;
+                };
+
+                // Ignore non-signal traffic (such as Bus::call replies) before touching locks.
+                if message.message_type() != Type::Signal {
+                    continue;
+                }
+
+                let owner_update = if self.demuxer.has_tracked_owners.load(Ordering::Acquire) {
+                    name_owner_changed_parts(&message)
+                } else {
+                    None
+                };
+
+                matched.clear();
+                {
+                    let mut state = self
+                        .demuxer
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+                    if let Some((name, new_owner)) = owner_update
+                        && let Some(entry) = state.owners.get_mut(&name)
+                    {
+                        entry.owner = (!new_owner.is_empty()).then_some(new_owner);
+                    }
+
+                    for (&id, subscriber) in &state.subscribers {
+                        if rule_matches_signal(&subscriber.rule, &message, &state.owners) {
+                            matched.push((id, Arc::clone(&subscriber.slot)));
+                        }
+                    }
+                }
+
+                if !matched.is_empty() {
+                    let parsed = signal(message);
+                    self.dispatch_event(&matched, || SignalEvent::Signal(parsed.clone()));
+                }
+            }
+
+            drop(messages);
+            self.disconnected(generation);
+
+            let disconnect_targets = self.clear_active_for(generation);
+            self.dispatch_event(&disconnect_targets, || SignalEvent::Disconnected);
+            self.wait_for_retry();
+        }
+    }
+
+    fn mark_ready(&self) {
+        let mut state = self
+            .demuxer
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.ready {
+            state.ready = true;
+            self.demuxer.ready_cond.notify_all();
+        }
+    }
+
+    fn clear_active_session(&self) {
+        let mut state = self
+            .demuxer
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active = None;
+        for rule in state.rules.values_mut() {
+            rule.added_on = None;
+        }
+        for owner in state.owners.values_mut() {
+            owner.owner = None;
+        }
+    }
+
+    fn clear_active_for(&self, generation: u64) -> Vec<(u64, Arc<SubscriberSlot>)> {
+        let mut state = self
+            .demuxer
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.active = None;
+        for rule in state.rules.values_mut() {
+            rule.added_on = None;
+        }
+        for owner in state.owners.values_mut() {
+            owner.owner = None;
+        }
+        state
+            .subscribers
+            .iter_mut()
+            .filter(|(_, sub)| sub.notify_lifecycle && sub.notified_gen == Some(generation))
+            .map(|(&id, sub)| {
+                sub.notified_gen = None;
+                (id, Arc::clone(&sub.slot))
+            })
+            .collect()
+    }
+
+    fn dispatch_event(
+        &self,
+        targets: &[(u64, Arc<SubscriberSlot>)],
+        mut make_event: impl FnMut() -> SignalEvent,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+
+        let mut to_remove = Vec::new();
+        for (id, slot) in targets {
+            if !slot.alive.load(Ordering::Acquire) {
+                continue;
+            }
+
+            let callback = slot
+                .cb
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            let Some(mut callback) = callback else {
+                continue;
+            };
+
+            let keep = callback(make_event());
+            if keep && slot.alive.load(Ordering::Acquire) {
+                *slot
+                    .cb
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(callback);
+            } else {
+                slot.alive.store(false, Ordering::Release);
+                to_remove.push(*id);
+            }
+        }
+
+        if !to_remove.is_empty() {
+            self.remove_subscribers(&to_remove);
+        }
+    }
+}
+
+fn decrement_rule(
+    rules: &mut HashMap<OwnedMatchRule, RuleState>,
+    rule: &OwnedMatchRule,
+    active_gen: Option<u64>,
+) -> Option<OwnedMatchRule> {
+    let entry = rules.get_mut(rule)?;
+    entry.count -= 1;
+    if entry.count > 0 {
+        return None;
+    }
+
+    let removed = rules.remove(rule)?;
+    (active_gen.is_some() && removed.added_on == active_gen).then(|| rule.clone())
+}
+
+fn add_match(connection: &Connection, rule: &OwnedMatchRule) -> zbus::Result<()> {
+    connection
+        .call_method(
+            Some(DBUS_NAME),
+            DBUS_PATH,
+            Some(DBUS_NAME),
+            "AddMatch",
+            rule,
+        )
+        .map(drop)
+}
+
+fn remove_match(connection: &Connection, rule: &OwnedMatchRule) -> zbus::Result<()> {
+    connection
+        .call_method(
+            Some(DBUS_NAME),
+            DBUS_PATH,
+            Some(DBUS_NAME),
+            "RemoveMatch",
+            rule,
+        )
+        .map(drop)
+}
+
+fn get_name_owner(connection: &Connection, name: &str) -> Option<String> {
+    let reply = connection
+        .call_method(
+            Some(DBUS_NAME),
+            DBUS_PATH,
+            Some(DBUS_NAME),
+            "GetNameOwner",
+            &(name,),
+        )
+        .ok()?;
+    let owner = reply.body().deserialize::<String>().ok()?;
+    (!owner.is_empty()).then_some(owner)
+}
+
+fn name_owner_changed_rule(name: &str) -> OwnedMatchRule {
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(DBUS_NAME)
+        .expect("valid DBus bus name")
+        .path(DBUS_PATH)
+        .expect("valid DBus path")
+        .interface(DBUS_NAME)
+        .expect("valid DBus interface")
+        .member("NameOwnerChanged")
+        .expect("valid member name")
+        .add_arg(name)
+        .expect("valid arg0")
+        .build();
+    OwnedMatchRule::from(rule)
+}
+
+fn well_known_tracked_sender(rule: &MatchRule<'_>) -> Option<String> {
+    match rule.sender() {
+        Some(BusName::WellKnown(name)) if name.as_str() != DBUS_NAME => Some(name.to_string()),
+        _ => None,
+    }
+}
+
+fn name_owner_changed_parts(message: &Message) -> Option<(String, String)> {
+    let header = message.header();
+    if header.sender().map(|s| s.as_str()) != Some(DBUS_NAME)
+        || header.interface().map(|i| i.as_str()) != Some(DBUS_NAME)
+        || header.member().map(|m| m.as_str()) != Some("NameOwnerChanged")
+    {
+        return None;
+    }
+
+    let (name, _old, new): (String, String, String) = message.body().deserialize().ok()?;
+    Some((name, new))
+}
+
+fn rule_matches_signal(
+    rule: &MatchRule<'_>,
+    message: &Message,
+    owners: &HashMap<String, OwnerEntry>,
+) -> bool {
+    if !matches!(rule.matches(message), Ok(true)) {
+        return false;
+    }
+
+    // `MatchRule::matches` cannot resolve well-known `sender` names against unique `:1.x` names,
+    // so verify well-known senders explicitly here against the bus daemon or tracked name owner.
+    if let Some(BusName::WellKnown(wk)) = rule.sender() {
+        let header = message.header();
+        let Some(msg_sender) = header.sender() else {
+            return false;
+        };
+
+        if wk.as_str() == DBUS_NAME {
+            return msg_sender.as_str() == DBUS_NAME;
+        }
+
+        return owners
+            .get(wk.as_str())
+            .and_then(|entry| entry.owner.as_deref())
+            == Some(msg_sender.as_str());
+    }
+
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -175,6 +857,7 @@ pub enum Argument {
 /// A signal heard on the bus.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SignalEvent {
+    Disconnected,
     Reconnected,
     Signal(Signal),
 }
@@ -314,6 +997,54 @@ impl Bus {
         );
     }
 
+    /// Watches signals matching `rule` on the shared bus reader thread.
+    ///
+    /// Returns a [`SignalGuard`] that unsubscribes on drop.
+    ///
+    /// Callbacks run directly on the shared bus reader thread and MUST be fast, non-blocking,
+    /// and MUST NOT call `Bus` synchronously.
+    pub fn watch_signals(
+        &self,
+        rule: MatchRule<'static>,
+        notify_lifecycle: bool,
+        on_event: impl FnMut(SignalEvent) -> bool + Send + 'static,
+    ) -> SignalGuard {
+        self.which
+            .manager()
+            .watch_signals(rule, notify_lifecycle, Box::new(on_event))
+    }
+
+    /// Signals matching `rule` across bus disconnects and reconnects, backed by a bounded queue.
+    pub fn signals_matching_with_reconnect(
+        &self,
+        rule: MatchRule<'static>,
+    ) -> impl Iterator<Item = SignalEvent> + use<> {
+        self.signals_matching(rule, true)
+    }
+
+    fn signals_matching(&self, rule: MatchRule<'static>, notify_lifecycle: bool) -> SignalStream {
+        let (sender, receiver) = mpsc::sync_channel(SIGNAL_CHANNEL_CAPACITY);
+        let lagged = Arc::new(AtomicBool::new(false));
+        let lagged_cb = Arc::clone(&lagged);
+
+        let guard = self.watch_signals(rule, notify_lifecycle, move |event| {
+            match sender.try_send(event) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    lagged_cb.store(true, Ordering::Release);
+                    true
+                }
+                Err(TrySendError::Disconnected(_)) => false,
+            }
+        });
+
+        SignalStream {
+            receiver,
+            lagged,
+            _guard: guard,
+        }
+    }
+
     /// Each signal of `interface` named `name`, waited for; from a Source's thread, never a view.
     pub fn signals(&self, interface: &str, name: &str) -> impl Iterator<Item = Signal> + use<> {
         let rule = MatchRule::builder()
@@ -324,10 +1055,11 @@ impl Bus {
             .expect("failed to watch signals: bad signal name")
             .build();
 
-        SignalIterator::new(*self, rule.into_owned(), false).filter_map(|event| match event {
-            SignalEvent::Signal(signal) => Some(signal),
-            SignalEvent::Reconnected => None,
-        })
+        self.signals_matching(rule.into_owned(), false)
+            .filter_map(|event| match event {
+                SignalEvent::Signal(signal) => Some(signal),
+                SignalEvent::Disconnected | SignalEvent::Reconnected => None,
+            })
     }
 
     /// As `signals`, only those the object at `path` sends, so other objects' never wake the thread.
@@ -347,10 +1079,11 @@ impl Bus {
             .expect("failed to watch signals: bad signal name")
             .build();
 
-        SignalIterator::new(*self, rule.into_owned(), false).filter_map(|event| match event {
-            SignalEvent::Signal(signal) => Some(signal),
-            SignalEvent::Reconnected => None,
-        })
+        self.signals_matching(rule.into_owned(), false)
+            .filter_map(|event| match event {
+                SignalEvent::Signal(signal) => Some(signal),
+                SignalEvent::Disconnected | SignalEvent::Reconnected => None,
+            })
     }
 
     /// As `signals_from`, with a notification after each successful signal subscription.
@@ -370,7 +1103,7 @@ impl Bus {
             .expect("failed to watch signals: bad signal name")
             .build();
 
-        SignalIterator::new(*self, rule.into_owned(), true)
+        self.signals_matching_with_reconnect(rule.into_owned())
     }
 
     /// Each call to `path` and `interface`, waited for; watch before taking the name, so no
@@ -538,86 +1271,37 @@ impl Iterator for MethodIterator {
     }
 }
 
-struct SignalIterator {
-    bus: Bus,
-    rule: MatchRule<'static>,
-    messages: Option<MessageIterator>,
-    generation: Option<u64>,
-    notify_reconnect: bool,
-    ever_subscribed: bool,
-    reconnect_pending: bool,
+struct SignalStream {
+    receiver: Receiver<SignalEvent>,
+    lagged: Arc<AtomicBool>,
+    _guard: SignalGuard,
 }
 
-impl SignalIterator {
-    fn new(bus: Bus, rule: MatchRule<'static>, notify_reconnect: bool) -> Self {
-        let mut iterator = Self {
-            bus,
-            rule,
-            messages: None,
-            generation: None,
-            notify_reconnect,
-            ever_subscribed: false,
-            reconnect_pending: false,
-        };
-        iterator.subscribe_once();
-        iterator
-    }
-
-    fn subscribe_once(&mut self) {
-        let manager = self.bus.which.manager();
-        if let Some((connection, generation)) = manager.connection() {
-            match MessageIterator::for_match_rule(self.rule.clone(), &connection, None) {
-                Ok(messages) => {
-                    self.messages = Some(messages);
-                    self.generation = Some(generation);
-                    self.ever_subscribed = true;
-                }
-                Err(_) => manager.disconnected(generation),
-            }
-        }
-    }
-}
-
-impl Iterator for SignalIterator {
+impl Iterator for SignalStream {
     type Item = SignalEvent;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(messages) = &mut self.messages {
-                match messages.next() {
-                    Some(Ok(message)) => return Some(SignalEvent::Signal(signal(message))),
-                    Some(Err(_)) | None => {
-                        self.messages = None;
-                        self.reconnect_pending = true;
-                        if let Some(generation) = self.generation.take() {
-                            self.bus.which.manager().disconnected(generation);
-                        }
-                    }
+        match self.receiver.try_recv() {
+            Ok(event) => return Some(event),
+            Err(TryRecvError::Empty) => {
+                if self.lagged.swap(false, Ordering::AcqRel) {
+                    return Some(SignalEvent::Reconnected);
                 }
             }
+            Err(TryRecvError::Disconnected) => {
+                if self.lagged.swap(false, Ordering::AcqRel) {
+                    return Some(SignalEvent::Reconnected);
+                }
+                return None;
+            }
+        }
 
-            let manager = self.bus.which.manager();
-            if let Some((connection, generation)) = manager.connection() {
-                match MessageIterator::for_match_rule(self.rule.clone(), &connection, None) {
-                    Ok(messages) => {
-                        self.messages = Some(messages);
-                        self.generation = Some(generation);
-                        let should_notify = self.notify_reconnect
-                            && (!self.ever_subscribed || self.reconnect_pending);
-                        self.ever_subscribed = true;
-                        self.reconnect_pending = false;
-                        if should_notify {
-                            return Some(SignalEvent::Reconnected);
-                        }
-                    }
-                    Err(_) => {
-                        manager.disconnected(generation);
-                        manager.wait_for_retry();
-                    }
-                }
-            } else {
-                manager.wait_for_retry();
-            }
+        match self.receiver.recv() {
+            Ok(event) => Some(event),
+            Err(_) => self
+                .lagged
+                .swap(false, Ordering::AcqRel)
+                .then_some(SignalEvent::Reconnected),
         }
     }
 }
@@ -908,5 +1592,90 @@ mod tests {
         // a struct's fields read back as a list, in order
         assert_eq!(read[5].list()[0].text(), "unix-session");
         assert_eq!(read[5].list()[1].get("session-id").text(), "3");
+    }
+
+    #[test]
+    fn demux_filters_well_known_senders_and_rule_fields() {
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender("org.freedesktop.login1")
+            .unwrap()
+            .path("/org/freedesktop/login1")
+            .unwrap()
+            .interface("org.freedesktop.DBus.Properties")
+            .unwrap()
+            .member("PropertiesChanged")
+            .unwrap()
+            .add_arg("org.freedesktop.login1.Manager")
+            .unwrap()
+            .build();
+
+        let from_logind = Message::signal(
+            "/org/freedesktop/login1",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .unwrap()
+        .sender(":1.5")
+        .unwrap()
+        .build(&("org.freedesktop.login1.Manager",))
+        .unwrap();
+
+        let from_stranger = Message::signal(
+            "/org/freedesktop/login1",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .unwrap()
+        .sender(":1.99")
+        .unwrap()
+        .build(&("org.freedesktop.login1.Manager",))
+        .unwrap();
+
+        let wrong_arg0 = Message::signal(
+            "/org/freedesktop/login1",
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+        )
+        .unwrap()
+        .sender(":1.5")
+        .unwrap()
+        .build(&("org.freedesktop.login1.Session",))
+        .unwrap();
+
+        let mut owners = HashMap::from([(
+            String::from("org.freedesktop.login1"),
+            OwnerEntry {
+                count: 1,
+                owner: Some(String::from(":1.5")),
+                owner_rule: name_owner_changed_rule("org.freedesktop.login1"),
+            },
+        )]);
+
+        assert!(rule_matches_signal(&rule, &from_logind, &owners));
+        assert!(!rule_matches_signal(&rule, &from_stranger, &owners));
+        assert!(!rule_matches_signal(&rule, &wrong_arg0, &owners));
+
+        // After NameOwnerChanged clears or moves ownership, old unique sender stops matching.
+        owners.get_mut("org.freedesktop.login1").unwrap().owner = Some(String::from(":1.6"));
+        assert!(!rule_matches_signal(&rule, &from_logind, &owners));
+
+        // Bus-emitted signals carry "org.freedesktop.DBus" directly as header sender.
+        let dbus_rule = name_owner_changed_rule("org.freedesktop.login1");
+        let bus_signal = Message::signal(DBUS_PATH, DBUS_NAME, "NameOwnerChanged")
+            .unwrap()
+            .sender(DBUS_NAME)
+            .unwrap()
+            .build(&("org.freedesktop.login1", ":1.5", ":1.6"))
+            .unwrap();
+        let spoofed_bus = Message::signal(DBUS_PATH, DBUS_NAME, "NameOwnerChanged")
+            .unwrap()
+            .sender(":1.99")
+            .unwrap()
+            .build(&("org.freedesktop.login1", ":1.5", ":1.6"))
+            .unwrap();
+
+        assert!(rule_matches_signal(&dbus_rule, &bus_signal, &owners));
+        assert!(!rule_matches_signal(&dbus_rule, &spoofed_bus, &owners));
     }
 }

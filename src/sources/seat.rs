@@ -12,10 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use zbus::MatchRule;
-use zbus::blocking::{Connection, MessageIterator};
-use zbus::zvariant::OwnedValue;
 
 use crate::backoff::Backoff;
+use crate::bus::{Bus, SignalEvent, Value};
 use crate::lock;
 
 const LOGIND: &str = "org.freedesktop.login1";
@@ -57,7 +56,7 @@ pub fn follow() {
     }
 }
 
-// follows the session until the bus is lost, and why it ended
+// follows the session over the shared system bus
 fn run() -> String {
     let session = lock::session();
 
@@ -65,29 +64,24 @@ fn run() -> String {
         return String::from("logind names no session");
     }
 
-    let connection = match Connection::system() {
-        Ok(connection) => connection,
-        Err(error) => return format!("cannot connect: {error}"),
-    };
-
     // subscribed before it is read, so no change falls between
     let rule = format!(
         "type='signal',sender='{LOGIND}',path='{session}',interface='{PROPERTIES}',\
          member='PropertiesChanged',arg0='{SESSION}'"
     );
-    let signals = match MatchRule::try_from(rule.as_str())
-        .and_then(|rule| MessageIterator::for_match_rule(rule, &connection, None))
-    {
-        Ok(signals) => signals,
+    let rule = match MatchRule::try_from(rule.as_str()) {
+        Ok(rule) => rule.into_owned(),
         Err(error) => return format!("cannot follow logind: {error}"),
     };
+    let signals = Bus::system().signals_matching_with_reconnect(rule);
 
-    read(&connection, session);
+    read(session);
 
     // read again on any change to the session, since one may only say `Active` was invalidated
-    for signal in signals {
-        if signal.is_ok() {
-            read(&connection, session);
+    for event in signals {
+        match event {
+            SignalEvent::Disconnected => SEATED.store(true, Ordering::Relaxed),
+            SignalEvent::Reconnected | SignalEvent::Signal(_) => read(session),
         }
     }
 
@@ -95,20 +89,8 @@ fn run() -> String {
 }
 
 // a session logind does not answer for keeps what it had
-fn read(connection: &Connection, session: &str) {
-    let active = connection
-        .call_method(
-            Some(LOGIND),
-            session,
-            Some(PROPERTIES),
-            "Get",
-            &(SESSION, "Active"),
-        )
-        .and_then(|reply| reply.body().deserialize::<OwnedValue>())
-        .ok()
-        .and_then(|value| bool::try_from(value).ok());
-
-    if let Some(active) = active {
+fn read(session: &str) {
+    if let Value::Bool(active) = Bus::system().property(LOGIND, session, SESSION, "Active") {
         SEATED.store(active, Ordering::Relaxed);
     }
 }

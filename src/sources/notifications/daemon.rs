@@ -97,30 +97,39 @@ impl Notifications {
     }
 
     pub fn dismiss(id: u32) {
-        Self::write().close(id, Reason::Dismissed);
+        {
+            Self::write().close(id, Reason::Dismissed);
+        }
+        super::wake();
     }
 
     // those of a stack, in one write
     pub fn dismiss_all(ids: &[u32]) {
-        let mut notifications = Self::write();
+        {
+            let mut notifications = Self::write();
 
-        for &id in ids {
-            notifications.close(id, Reason::Dismissed);
+            for &id in ids {
+                notifications.close(id, Reason::Dismissed);
+            }
         }
+        super::wake();
     }
 
     pub fn clear() {
-        let mut notifications = Self::write();
+        {
+            let mut notifications = Self::write();
 
-        let mut ids = Vec::new();
+            let mut ids = Vec::new();
 
-        for notification in &notifications.list {
-            ids.push(notification.id);
+            for notification in &notifications.list {
+                ids.push(notification.id);
+            }
+
+            for id in ids {
+                notifications.close(id, Reason::Dismissed);
+            }
         }
-
-        for id in ids {
-            notifications.close(id, Reason::Dismissed);
-        }
+        super::wake();
     }
 
     /*
@@ -133,9 +142,18 @@ impl Notifications {
             return;
         }
 
-        let mut notifications = Self::write();
-        if notifications.expires(id, version) {
-            notifications.close(id, Reason::Expired);
+        let closed = {
+            let mut notifications = Self::write();
+            if notifications.expires(id, version) {
+                notifications.close(id, Reason::Expired);
+                true
+            } else {
+                false
+            }
+        };
+
+        if closed {
+            super::wake();
         }
     }
 
@@ -149,23 +167,29 @@ impl Notifications {
 
     // a button was pressed, pass the key from notification.actions()
     pub fn invoke(id: u32, key: &str) {
-        Self::write().run_action(id, key);
+        {
+            Self::write().run_action(id, key);
+        }
+        super::wake();
     }
 
     // the notification itself was clicked: its default action, or a dismiss when it has none
     pub fn click(id: u32) {
-        let mut notifications = Self::write();
+        {
+            let mut notifications = Self::write();
 
-        let has_default = notifications
-            .list
-            .iter()
-            .any(|notification| notification.id == id && notification.has_default);
+            let has_default = notifications
+                .list
+                .iter()
+                .any(|notification| notification.id == id && notification.has_default);
 
-        if has_default {
-            notifications.run_action(id, server::DEFAULT_ACTION);
-        } else {
-            notifications.close(id, Reason::Dismissed);
+            if has_default {
+                notifications.run_action(id, server::DEFAULT_ACTION);
+            } else {
+                notifications.close(id, Reason::Dismissed);
+            }
         }
+        super::wake();
     }
 
     /*
@@ -174,7 +198,11 @@ impl Notifications {
      * nowhere and never logged. False when there is nothing to reply to, text empty or no field
      */
     pub fn reply(id: u32, text: &str) -> bool {
-        Self::write().send_reply(id, text)
+        let sent = Self::write().send_reply(id, text);
+        if sent {
+            super::wake();
+        }
+        sent
     }
 
     fn send_reply(&mut self, id: u32, text: &str) -> bool {

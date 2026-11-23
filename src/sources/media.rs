@@ -15,9 +15,11 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use zbus::{MatchRule, message::Type};
+
 use super::lyrics;
 use super::palette::Palette;
-use crate::bus::{Argument, Bus, Signal, SignalEvent, Value};
+use crate::bus::{Argument, Bus, SignalEvent, SignalGuard, Value};
 use kanade_runtime::service::Service;
 use kanade_runtime::{Color, MutexExt};
 
@@ -77,6 +79,7 @@ static WATCHED: AtomicBool = AtomicBool::new(false);
 struct Feed {
     send: Sender<Event>,
     events: Mutex<Receiver<Event>>,
+    _guards: Vec<SignalGuard>,
 }
 
 static FEED: OnceLock<Feed> = OnceLock::new();
@@ -933,70 +936,72 @@ fn transport_call(bus: Bus, players: &mut Players, transport: Transport) -> Resu
 
 // watched before the first look, so a player opening in between is not missed
 fn feed(bus: Bus) -> &'static Feed {
-    feed_with(|send| {
-        forward_reconnect(
-            bus.signals_from_with_reconnect("/org/freedesktop/DBus", DBUS, "NameOwnerChanged"),
-            send.clone(),
-            |signal| Event::owner(signal.arguments()),
-        );
-        forward(
-            bus.signals(PROPERTIES, "PropertiesChanged"),
-            send.clone(),
-            |signal| Event::changed(signal.sender(), signal.path(), signal.arguments()),
-        );
-        forward(bus.signals(PLAYER, "Seeked"), send.clone(), |signal| {
-            Event::seeked(signal.sender(), signal.path())
-        });
-    })
-}
-
-fn feed_with(watch: impl FnOnce(&Sender<Event>)) -> &'static Feed {
     FEED.get_or_init(|| {
         let (send, events) = mpsc::channel();
-        watch(&send);
+
+        let owner_rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .path("/org/freedesktop/DBus")
+            .expect("valid DBus path")
+            .interface(DBUS)
+            .expect("valid DBus interface")
+            .member("NameOwnerChanged")
+            .expect("valid NameOwnerChanged member")
+            .build();
+        let owner_send = send.clone();
+        let owner_guard = bus.watch_signals(owner_rule, true, move |event| match event {
+            SignalEvent::Disconnected => true,
+            SignalEvent::Reconnected => owner_send.send(Event::Reconnected).is_ok(),
+            SignalEvent::Signal(signal) => match Event::owner(signal.arguments()) {
+                Some(ev) => owner_send.send(ev).is_ok(),
+                None => true,
+            },
+        });
+
+        let changed_rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .path(PATH)
+            .expect("valid MPRIS path")
+            .interface(PROPERTIES)
+            .expect("valid Properties interface")
+            .member("PropertiesChanged")
+            .expect("valid PropertiesChanged member")
+            .build();
+        let changed_send = send.clone();
+        let changed_guard = bus.watch_signals(changed_rule, false, move |event| match event {
+            SignalEvent::Signal(signal) => {
+                match Event::changed(signal.sender(), signal.path(), signal.arguments()) {
+                    Some(ev) => changed_send.send(ev).is_ok(),
+                    None => true,
+                }
+            }
+            SignalEvent::Disconnected | SignalEvent::Reconnected => true,
+        });
+
+        let seeked_rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .path(PATH)
+            .expect("valid MPRIS path")
+            .interface(PLAYER)
+            .expect("valid Player interface")
+            .member("Seeked")
+            .expect("valid Seeked member")
+            .build();
+        let seeked_send = send.clone();
+        let seeked_guard = bus.watch_signals(seeked_rule, false, move |event| match event {
+            SignalEvent::Signal(signal) => match Event::seeked(signal.sender(), signal.path()) {
+                Some(ev) => seeked_send.send(ev).is_ok(),
+                None => true,
+            },
+            SignalEvent::Disconnected | SignalEvent::Reconnected => true,
+        });
 
         Feed {
             send,
             events: Mutex::new(events),
+            _guards: vec![owner_guard, changed_guard, seeked_guard],
         }
     })
-}
-
-// as `forward`, for the stream that also says when the bus came back
-fn forward_reconnect(
-    mut signals: impl Iterator<Item = SignalEvent> + Send + 'static,
-    events: Sender<Event>,
-    event: impl Fn(&Signal) -> Option<Event> + Send + 'static,
-) {
-    supervise::spawn("media bus watch", move || {
-        for signal in signals.by_ref() {
-            let event = match signal {
-                SignalEvent::Reconnected => Some(Event::Reconnected),
-                SignalEvent::Signal(signal) => event(&signal),
-            };
-            if let Some(event) = event
-                && events.send(event).is_err()
-            {
-                return;
-            }
-        }
-    });
-}
-
-// each signal stream blocks, so each gets a thread that hands what counts to the follower
-fn forward(
-    mut signals: impl Iterator<Item = Signal> + Send + 'static,
-    events: Sender<Event>,
-    event: impl Fn(&Signal) -> Option<Event> + Send + 'static,
-) {
-    // a restart goes on with the same subscription, so no signal is lost to it
-    supervise::spawn("media bus watch", move || {
-        for event in signals.by_ref().filter_map(|signal| event(&signal)) {
-            if events.send(event).is_err() {
-                return;
-            }
-        }
-    });
 }
 
 fn post(changes: Vec<Change>, now: Instant) {

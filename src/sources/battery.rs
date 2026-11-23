@@ -22,7 +22,7 @@ use kanade_runtime::{MutexExt, service::Service};
 
 use super::osd::UPOWER;
 use super::session;
-use super::wake::{Announcer, Pace, Wakes};
+use super::wake::{Pace, Wakes};
 use crate::backoff::Backoff;
 use crate::bus::Bus;
 use crate::config::{self, CriticalAction};
@@ -42,13 +42,6 @@ const PACE: Pace = Pace {
 
     // a draining battery announces nothing on some laptops, so its percent is read this often
     idle: Some(Duration::from_secs(5)),
-};
-
-// the kernel announces each change to a power supply, like a charger going in
-pub const POWER: Announcer = Announcer {
-    program: "udevadm",
-    args: &["monitor", "--kernel", "--subsystem-match=power_supply"],
-    announces: |line| line.starts_with("KERNEL["),
 };
 
 const POWER_SUPPLIES: &str = "/sys/class/power_supply";
@@ -461,7 +454,7 @@ fn id() -> Id {
 
 // runs on its own thread for good
 pub fn follow() {
-    let mut wakes = Wakes::new(PACE, vec![POWER]);
+    let mut wakes = Wakes::watch(PACE, Vec::new(), &["power_supply"]);
     let mut shown = None;
     let mut last = None;
     let mut estimated: Option<Instant> = None;

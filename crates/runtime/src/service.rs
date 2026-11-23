@@ -233,7 +233,10 @@ fn find<S: Service>() -> &'static RwLock<S> {
 
     // stored first, so the thread's own reads and writes find this same Service
     if S::LISTENS {
-        thread::spawn(keep_listening::<S>);
+        thread::Builder::new()
+            .name(String::from("service-listen"))
+            .spawn(keep_listening::<S>)
+            .expect("failed to start service listener");
     }
 
     service
