@@ -17,8 +17,8 @@ use std::time::Instant;
 use kanade_runtime::service::{self, Service};
 use kanade_runtime::ui::{Role, Semantics};
 use kanade_runtime::{
-    Center, Column, Cursor, End, Image, ImageState, Key, Rectangle, Row, Scroll, SpaceBetween,
-    Stack, Start, Text, Widget, children,
+    Center, Column, Cursor, End, Image, Key, Rectangle, Row, Scroll, SpaceBetween, Stack, Start,
+    Text, Widget, children,
 };
 
 use crate::icon::Icon;
@@ -64,9 +64,6 @@ const _: () = assert!(
 
 // a group's title, as tall as a target, as `pad::frame`'s header is
 const HEADER: f32 = TARGET;
-
-// the emoji drawn at twice their size, crisp at scale 2
-const SCALE: f32 = 2.0;
 
 // pixels per wheel line
 const WHEEL: f32 = 40.0;
@@ -686,12 +683,9 @@ fn tile(monitor: &str, visit: u64, emoji: &'static emojis::Emoji, ring: bool) ->
         .fill(theme::island().surface_container)
         .align_child(Center, Center);
 
-    let picture = picture::picture(emoji.as_str())
-        .map(|path| Image::contain(path).thumbnail((CELL * SCALE) as u32, (CELL * SCALE) as u32));
-
-    let plate = match picture.as_ref().map(Image::state) {
-        Some(ImageState::Ready) => plate.fill(picture.expect("a ready picture")),
-        _ => plate.child(glyph(emoji)),
+    let plate = match picture::picture(emoji.as_str()).map(Image::contain_bitmap) {
+        Some(picture) => plate.fill(picture),
+        None => plate.child(glyph(emoji)),
     };
 
     let monitor = monitor.to_owned();

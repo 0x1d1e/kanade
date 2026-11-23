@@ -353,18 +353,23 @@ pub fn island(monitor: &Monitor) -> LayerWindow {
         .is_some_and(|(shell, laid)| shell.form != Merge::Fold || laid.held > 0.0);
     let blur_shown = (pane::blurs(out) || sliding || merged_dock_visible) && (!covered || raised);
     let mut layers: Vec<Box<dyn Widget>> = Vec::new();
-    let mut pane = None;
 
     // a layer that is not there takes its place all the same, so the targets after keep theirs
     let nothing = || Box::new(Rectangle::new().width(0.0).height(0.0)) as Box<dyn Widget>;
+    let canvas_at = |layers| in_canvas(shell.as_ref().map(|_| origin), canvas, layers);
 
-    match body_pane(pane_body, body_rect, shape.radius, plate.is_some()) {
-        Pane::United(united) => {
-            pane = Some(united);
-            layers.push(nothing());
-        }
-        Pane::Under(under) => layers.push(under),
-    }
+    let pane = match body_pane(pane_body, body_rect, shape.radius, plate.is_some()) {
+        Pane::United(united) => united,
+        Pane::Under(under) => canvas_at(vec![Box::new(
+            Rectangle::new()
+                .width(body_rect.width)
+                .height(body_rect.height)
+                .align_child(Start, Start)
+                .translate(body_rect.x, body_rect.y)
+                .child(under),
+        )]),
+    };
+    layers.push(nothing());
 
     layers.push(Box::new(holder));
 
@@ -422,14 +427,12 @@ pub fn island(monitor: &Monitor) -> LayerWindow {
         ));
     }
 
-    let canvas_at = |layers| in_canvas(shell.as_ref().map(|_| origin), canvas, layers);
-
     let mut layers = vec![canvas_at(vec![
         Box::new(hover),
         Box::new(Stack::new(under)),
     ])];
 
-    layers.push(pane.unwrap_or_else(nothing));
+    layers.push(pane);
     layers.push(canvas_at(vec![Box::new(body)]));
 
     /*

@@ -122,6 +122,8 @@ impl Service for Banners {
         }
     }
 
+    const LISTENS: bool = true;
+
     // sleeps until a Banner's time runs out or a nudge, so no Banner showing never wakes
     fn listen() {
         let receiver = NUDGE.receiver();

@@ -1841,6 +1841,25 @@ fn series(calendar: ICalendar) -> Vec<ICalendar> {
                 timezones.push(component);
             }
             ICalendarComponentType::VEvent => {
+                component.entries.retain(|entry| {
+                    !matches!(
+                        entry.name,
+                        ICalendarProperty::Attendee
+                            | ICalendarProperty::Organizer
+                            | ICalendarProperty::Attach
+                            | ICalendarProperty::Comment
+                            | ICalendarProperty::Categories
+                            | ICalendarProperty::Contact
+                            | ICalendarProperty::Resources
+                            | ICalendarProperty::RelatedTo
+                            | ICalendarProperty::RequestStatus
+                            | ICalendarProperty::Created
+                            | ICalendarProperty::Dtstamp
+                            | ICalendarProperty::LastModified
+                            | ICalendarProperty::Other(_)
+                    )
+                });
+
                 let key = uid(&component).filter(|uid| recurring.contains(uid));
                 let alone =
                     key.is_none() && component.property(&ICalendarProperty::Rrule).is_some();
@@ -3099,6 +3118,139 @@ mod tests {
         assert_eq!(
             complete(&split, from, to, plus_two),
             complete(&raw, from, to, plus_two)
+        );
+    }
+
+    #[test]
+    fn series_prunes_vevent_bloat_properties_while_preserving_scheduling_and_display_data() {
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n\
+             BEGIN:VTIMEZONE\r\n\
+             TZID:Custom/Zone\r\n\
+             X-LIC-LOCATION:UTC\r\n\
+             BEGIN:STANDARD\r\n\
+             TZOFFSETFROM:+0000\r\n\
+             TZOFFSETTO:+0000\r\n\
+             TZNAME:UTC\r\n\
+             DTSTART:19700101T000000\r\n\
+             END:STANDARD\r\n\
+             END:VTIMEZONE\r\n\
+             {}\
+             END:VCALENDAR\r\n",
+            event(&[
+                "UID:standup",
+                "SUMMARY:Team Standup",
+                "DESCRIPTION:Daily sync",
+                "URL:https://meet.example.com/standup",
+                "LOCATION:Room 1",
+                "STATUS:CONFIRMED",
+                "SEQUENCE:2",
+                "DTSTART;TZID=Custom/Zone:20261001T090000",
+                "DURATION:PT30M",
+                "RRULE:FREQ=DAILY",
+                "ATTENDEE;CN=Alice:mailto:alice@example.com",
+                "ORGANIZER;CN=Bob:mailto:bob@example.com",
+                "ATTACH:https://example.com/agenda.pdf",
+                "COMMENT:Optional",
+                "CATEGORIES:Work,Sync",
+                "CONTACT:Bob",
+                "RESOURCES:Projector",
+                "RELATED-TO:parent-uid",
+                "REQUEST-STATUS:2.0;Success",
+                "CREATED:20260901T000000Z",
+                "DTSTAMP:20260901T000000Z",
+                "LAST-MODIFIED:20260902T000000Z",
+                "X-ALT-DESC;FMTTYPE=text/html:<p>Daily sync</p>",
+                "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nDESCRIPTION:Reminder\r\nEND:VALARM",
+            ]),
+        );
+
+        let raw = parse(&ics).expect("a calendar");
+        let split: Vec<ICalendar> = raw.clone().into_iter().flat_map(series).collect();
+        assert_eq!(split.len(), 1);
+
+        let vevent = split[0]
+            .components
+            .iter()
+            .find(|c| c.component_type == ICalendarComponentType::VEvent)
+            .expect("vevent");
+
+        for dropped in [
+            ICalendarProperty::Attendee,
+            ICalendarProperty::Organizer,
+            ICalendarProperty::Attach,
+            ICalendarProperty::Comment,
+            ICalendarProperty::Categories,
+            ICalendarProperty::Contact,
+            ICalendarProperty::Resources,
+            ICalendarProperty::RelatedTo,
+            ICalendarProperty::RequestStatus,
+            ICalendarProperty::Created,
+            ICalendarProperty::Dtstamp,
+            ICalendarProperty::LastModified,
+        ] {
+            assert!(
+                vevent.property(&dropped).is_none(),
+                "{dropped:?} not pruned"
+            );
+        }
+        assert!(
+            !vevent
+                .entries
+                .iter()
+                .any(|entry| matches!(entry.name, ICalendarProperty::Other(_))),
+            "Other/X- properties not pruned"
+        );
+
+        assert_eq!(
+            text(vevent, &ICalendarProperty::Summary).as_deref(),
+            Some("Team Standup")
+        );
+        assert_eq!(
+            text(vevent, &ICalendarProperty::Description).as_deref(),
+            Some("Daily sync")
+        );
+        assert_eq!(
+            text(vevent, &ICalendarProperty::Url).as_deref(),
+            Some("https://meet.example.com/standup")
+        );
+        assert_eq!(
+            text(vevent, &ICalendarProperty::Location).as_deref(),
+            Some("Room 1")
+        );
+        assert!(vevent.property(&ICalendarProperty::Rrule).is_some());
+
+        // VTimezone X-LIC-LOCATION and VAlarm remain intact.
+        let vtz = split[0]
+            .components
+            .iter()
+            .find(|c| c.component_type == ICalendarComponentType::VTimezone)
+            .expect("vtimezone");
+        assert!(
+            vtz.entries
+                .iter()
+                .any(|entry| matches!(entry.name, ICalendarProperty::Other(_)))
+        );
+        let valarm = split[0]
+            .components
+            .iter()
+            .find(|c| c.component_type == ICalendarComponentType::VAlarm)
+            .expect("valarm");
+        assert!(valarm.property(&ICalendarProperty::Trigger).is_some());
+
+        let from = day(2026, 10, 5);
+        let to = day(2026, 10, 7);
+        assert_eq!(
+            complete(&split, from, to, plus_two),
+            complete(&raw, from, to, plus_two)
+        );
+        let span = (
+            instant(at(from, 0, 0), &plus_two).unwrap(),
+            instant(at(to, 0, 0), &plus_two).unwrap(),
+        );
+        assert_eq!(
+            reminded(&split, span, plus_two),
+            reminded(&raw, span, plus_two)
         );
     }
 }

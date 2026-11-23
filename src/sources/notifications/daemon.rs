@@ -78,6 +78,8 @@ impl Service for Notifications {
         }
     }
 
+    const LISTENS: bool = true;
+
     fn listen() {
         server::run();
     }

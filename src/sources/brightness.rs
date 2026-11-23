@@ -97,6 +97,8 @@ impl Service for Brightness {
         self.percent != before
     }
 
+    const LISTENS: bool = true;
+
     fn listen() {
         loop {
             thread::sleep(Self::interval());

@@ -34,7 +34,9 @@ pub trait Service: Send + Sync + Sized + 'static {
 
     /// Runs on the Service's own thread, so waiting here never stalls drawing.
     /// Services changed only by events or input leave this empty; polling Services
-    /// override it with their own loop.
+    /// override it with their own loop and set `LISTENS = true`.
+    const LISTENS: bool = false;
+
     fn listen() {}
 
     fn read() -> RwLockReadGuard<'static, Self> {
@@ -230,7 +232,9 @@ fn find<S: Service>() -> &'static RwLock<S> {
     drop(services);
 
     // stored first, so the thread's own reads and writes find this same Service
-    thread::spawn(keep_listening::<S>);
+    if S::LISTENS {
+        thread::spawn(keep_listening::<S>);
+    }
 
     service
 }
@@ -423,6 +427,8 @@ mod tests {
     static LISTENS: Mutex<u32> = Mutex::new(0);
 
     impl Service for Flaky {
+        const LISTENS: bool = true;
+
         fn new() -> Self {
             Self
         }

@@ -1,19 +1,17 @@
 /*
- * color emoji fonts provide PNGs, not outlines; write each requested image as an icon file. Memoize
- * visible tiles only, and let content-addressed `raster::write` reduce repeats to an `exists()` check.
+ * color emoji fonts provide PNGs, not outlines; decode each requested image into memory once.
+ * Memoize visible tiles only so repeated frames share the same decoded bitmap.
  */
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::io::Cursor;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use fontconfig::Fontconfig;
-use kanade_runtime::{MutexExt, font_file_bytes, request_frame};
+use kanade_runtime::{Bitmap, MOST_PIXELS, MutexExt, font_file_bytes, request_frame};
 use rustybuzz::ttf_parser::{GlyphId, RasterImageFormat};
 use rustybuzz::{Face, UnicodeBuffer};
-
-use crate::raster;
 
 // the size asked of the font, which gives its nearest; the tile scales it to its cell
 const PIXELS: u16 = 128;
@@ -22,10 +20,11 @@ const PIXELS: u16 = 128;
 // there is no emoji font, so they show as letters
 const PICTURES_LIMIT: usize = 256;
 
-static PICTURES: LazyLock<Mutex<HashMap<&'static str, Option<PathBuf>>>> =
-    LazyLock::new(Mutex::default);
+type Pictures = HashMap<&'static str, Option<Arc<Bitmap>>>;
 
-fn remember(key: &'static str, picture: Option<PathBuf>) {
+static PICTURES: LazyLock<Mutex<Pictures>> = LazyLock::new(Mutex::default);
+
+fn remember(key: &'static str, picture: Option<Arc<Bitmap>>) {
     let mut pictures = PICTURES.locked();
     if pictures.len() >= PICTURES_LIMIT && !pictures.contains_key(key) {
         pictures.clear();
@@ -64,8 +63,8 @@ static FACE: LazyLock<Option<Face<'static>>> = LazyLock::new(|| {
     Face::from_slice(bytes, index)
 });
 
-// `emoji`'s picture, rasterized the first time it is asked for
-pub fn picture(emoji: &str) -> Option<PathBuf> {
+// `emoji`'s picture, decoded the first time it is asked for
+pub fn picture(emoji: &str) -> Option<Arc<Bitmap>> {
     // a string not of the table's own is not one this memo can hold
     let key = emojis::get(emoji).map(|emoji| emoji.as_str())?;
 
@@ -103,7 +102,7 @@ pub fn picture(emoji: &str) -> Option<PathBuf> {
 }
 
 // what the emoji font holds for `emoji`, shaped as the Surface would draw it
-fn drawn(emoji: &str) -> Option<PathBuf> {
+fn drawn(emoji: &str) -> Option<Arc<Bitmap>> {
     let face = FACE.as_ref()?;
 
     // shaped, since a flag or a family is one glyph made of several characters
@@ -122,7 +121,56 @@ fn drawn(emoji: &str) -> Option<PathBuf> {
         .glyph_raster_image(id, PIXELS)
         .filter(|image| image.format == RasterImageFormat::PNG)?;
 
-    Some(raster::write("emoji", "png", image.data))
+    decode_png(image.data).map(Arc::new)
+}
+
+fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    let (width, height) = (info.width, info.height);
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|count| usize::try_from(count).ok())
+        .filter(|&count| count <= MOST_PIXELS)?;
+
+    let size = reader.output_buffer_size()?;
+    if size > MOST_PIXELS * 4 {
+        return None;
+    }
+
+    let mut into = vec![0; size];
+    let frame = reader.next_frame(&mut into).ok()?;
+    into.truncate(frame.buffer_size());
+
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => into,
+        png::ColorType::Rgb => into
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => into
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[gray, alpha]| [gray, gray, gray, alpha])
+            .collect(),
+        png::ColorType::Grayscale => into
+            .iter()
+            .flat_map(|&gray| [gray, gray, gray, 255])
+            .collect(),
+        png::ColorType::Indexed => return None,
+    };
+
+    if rgba.len() != pixels * 4 {
+        return None;
+    }
+
+    Some(Bitmap::from_rgba(width, height, rgba))
 }
 
 // the font fontconfig picks for emoji, and which of the file's fonts it is

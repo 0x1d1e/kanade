@@ -294,6 +294,8 @@ impl Service for IslandService {
         }
     }
 
+    const LISTENS: bool = true;
+
     /*
      * sleeps until the next deadline or a nudge, so an idle island never wakes;
      * a nudge sent between the read and the wait is still queued, so the wait never misses it.

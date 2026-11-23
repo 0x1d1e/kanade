@@ -68,6 +68,16 @@ impl Image {
         }
     }
 
+    /// Pixels the caller decoded itself, scaled to fit wholly inside its box.
+    pub fn contain_bitmap(picture: Arc<Bitmap>) -> Self {
+        Self {
+            path: PathBuf::new(),
+            fit: Fit::Contain,
+            thumbnail: None,
+            picture: Some(picture),
+        }
+    }
+
     /*
      * keeps a small copy big enough to cover width by height, for pictures
      * shown far smaller than their file, like a list of wallpapers

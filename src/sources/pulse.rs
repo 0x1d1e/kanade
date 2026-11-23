@@ -64,6 +64,8 @@ impl Service for Audio {
         ) != before
     }
 
+    const LISTENS: bool = true;
+
     // the sound server also announces changes to devices nothing shows
     fn listen() {
         watch(|| {
