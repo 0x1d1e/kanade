@@ -26,34 +26,21 @@ pub(super) fn sane(scale: f32) -> Option<f32> {
     scale.is_finite().then(|| scale.clamp(LEAST, MOST))
 }
 
-/*
- * what a surface needs to show at a scale like 1.25: the compositor says the
- * exact scale, and the viewport shows the bigger buffer at the window's size
- */
-pub struct Fractional {
-    pub scale: WpFractionalScaleV1,
-    pub viewport: WpViewport,
-}
-
-// both have to go before the surface they belong to
-impl Drop for Fractional {
-    fn drop(&mut self) {
-        self.scale.destroy();
-        self.viewport.destroy();
-    }
-}
-
 impl WaylandState {
+    // a single viewport per surface when the compositor advertises wp_viewporter
+    pub fn make_viewport(&self, surface: &WlSurface) -> Option<WpViewport> {
+        let viewporter = self.viewporter.as_ref()?;
+
+        Some(viewporter.get_viewport(surface, &self.qh, ()))
+    }
+
     // none when the compositor lacks either protocol, then windows use whole scales
-    pub fn make_fractional(&self, surface: &WlSurface) -> Option<Fractional> {
-        let (Some(manager), Some(viewporter)) = (&self.fractional_scale, &self.viewporter) else {
+    pub fn make_fractional(&self, surface: &WlSurface) -> Option<WpFractionalScaleV1> {
+        let (Some(manager), Some(_)) = (&self.fractional_scale, &self.viewporter) else {
             return None;
         };
 
-        let scale = manager.get_fractional_scale(surface, &self.qh, surface.clone());
-        let viewport = viewporter.get_viewport(surface, &self.qh, ());
-
-        Some(Fractional { scale, viewport })
+        Some(manager.get_fractional_scale(surface, &self.qh, surface.clone()))
     }
 }
 

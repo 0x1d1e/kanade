@@ -1,14 +1,21 @@
 use std::time::Instant;
 
 use smithay_client_toolkit::compositor::FrameCallbackData;
+use wayland_client::Proxy;
 
 use crate::clock;
 use crate::frame;
-use crate::graphics::Renderer;
+use crate::graphics::{Gpu, Renderer};
 use crate::timing::{self, Timing};
 use crate::ui_scale;
 
 use super::surface::{Content, OpenWindow, View};
+
+pub(super) enum Clear {
+    Gpu,
+    Buffer,
+    Skipped,
+}
 
 impl OpenWindow {
     // whether the view drawn says the window is to be shown; a normal window always is
@@ -240,54 +247,109 @@ impl OpenWindow {
      * that presenting the frame makes
      */
     fn present(&mut self, renderer: Renderer) -> bool {
-        let (buffer_width, buffer_height) = match &self.fractional {
-            // a buffer at the exact scale, shown back at the window's size
-            Some(fractional) => {
-                let width = self.width as i32;
-                let height = self.height as i32;
+        let commands = renderer.finish();
 
-                fractional.viewport.set_destination(width, height);
+        if self.gpu.is_none()
+            && commands.is_empty()
+            && (self.viewport.is_some() || (self.width == 1 && self.height == 1))
+            && self.attach_hidden_buffer(self.width as i32, self.height as i32)
+        {
+            return true;
+        }
 
-                (
-                    to_real_pixels(self.width, self.scale),
-                    to_real_pixels(self.height, self.scale),
-                )
-            }
+        let (buffer_width, buffer_height) = self.target_buffer_size(self.width, self.height);
 
-            None => {
-                // a whole number of pixels per logical pixel, at least one: set_buffer_scale(0)
-                // is a protocol error, and a buffer of no pixels shows nothing
-                let whole = self.scale.round().max(1.0) as u32;
+        let display = self.connection.backend().display_ptr().cast();
+        let surface = self.role.wl_surface().id().as_ptr().cast();
+        let gpu = self.gpu.get_or_insert_with(|| Gpu::new(display, surface));
 
-                self.role.wl_surface().set_buffer_scale(whole as i32);
-
-                (self.width * whole, self.height * whole)
-            }
-        };
-
-        self.gpu
-            .draw(renderer.finish(), buffer_width, buffer_height)
+        gpu.draw(commands, buffer_width, buffer_height)
     }
 
-    // draw a transparent 1x1 frame to keep the layer surface mapped without visual artifacts or unmap races
-    pub fn clear_to_hidden(&mut self) -> bool {
-        let (buffer_width, buffer_height) = match &self.fractional {
-            Some(fractional) => {
-                fractional.viewport.set_destination(1, 1);
+    // draw or attach a transparent 1x1 frame to keep the layer surface mapped without visual artifacts or unmap races
+    pub(super) fn clear_to_hidden(&mut self) -> Clear {
+        // Attaching a buffer before the compositor's initial `configure` is a wlr-layer-shell protocol error.
+        if self.configured.is_none() {
+            return Clear::Skipped;
+        }
 
-                (to_real_pixels(1, self.scale), to_real_pixels(1, self.scale))
-            }
+        if self.gpu.is_none() {
+            return if self.attach_hidden_buffer(1, 1) {
+                Clear::Buffer
+            } else {
+                Clear::Skipped
+            };
+        }
 
-            None => {
-                let whole = self.scale.round().max(1.0) as u32;
+        let (buffer_width, buffer_height) = self.target_buffer_size(1, 1);
 
-                self.role.wl_surface().set_buffer_scale(whole as i32);
-
-                (whole, whole)
-            }
+        let Some(gpu) = self.gpu.as_mut() else {
+            return Clear::Skipped;
         };
 
-        self.gpu.draw(Vec::new(), buffer_width, buffer_height)
+        if gpu.draw(Vec::new(), buffer_width, buffer_height) {
+            Clear::Gpu
+        } else {
+            Clear::Skipped
+        }
+    }
+
+    fn target_buffer_size(&mut self, logical_width: u32, logical_height: u32) -> (u32, u32) {
+        if self.fractional.is_some() {
+            if let Some(viewport) = &self.viewport {
+                viewport.set_destination(logical_width as i32, logical_height as i32);
+                self.viewport_scaled = true;
+            }
+
+            (
+                to_real_pixels(logical_width, self.scale),
+                to_real_pixels(logical_height, self.scale),
+            )
+        } else {
+            if self.viewport_scaled
+                && let Some(viewport) = &self.viewport
+            {
+                viewport.set_destination(-1, -1);
+                self.viewport_scaled = false;
+            }
+
+            // a whole number of pixels per logical pixel, at least one: set_buffer_scale(0)
+            // is a protocol error, and a buffer of no pixels shows nothing
+            let whole = self.scale.round().max(1.0) as u32;
+
+            self.role.wl_surface().set_buffer_scale(whole as i32);
+
+            (logical_width * whole, logical_height * whole)
+        }
+    }
+
+    fn attach_hidden_buffer(&mut self, dest_width: i32, dest_height: i32) -> bool {
+        // Never attach a wl_shm/spb buffer while Vulkan WSI owns the surface.
+        if self.gpu.is_some() {
+            return false;
+        }
+
+        if self.hidden_buffer.is_none() {
+            self.hidden_buffer = self.hidden_buffers.create_buffer(&self.qh);
+        }
+
+        let Some(buffer) = &self.hidden_buffer else {
+            return false;
+        };
+
+        let surface = self.role.wl_surface();
+        surface.set_buffer_scale(1);
+
+        if let Some(viewport) = &self.viewport {
+            viewport.set_destination(dest_width, dest_height);
+            self.viewport_scaled = true;
+        }
+
+        surface.attach(Some(buffer), 0, 0);
+        surface.damage_buffer(0, 0, 1, 1);
+        surface.commit();
+
+        true
     }
 }
 

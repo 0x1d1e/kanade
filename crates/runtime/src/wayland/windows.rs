@@ -1,10 +1,6 @@
-use wayland_client::{
-    Proxy,
-    protocol::{wl_output::WlOutput, wl_surface::WlSurface},
-};
+use wayland_client::protocol::{wl_output::WlOutput, wl_surface::WlSurface};
 
 use crate::changes::{self, Reads};
-use crate::graphics::Gpu;
 use crate::input::{KeyboardState, Pointer, focus, released};
 use crate::ui_scale;
 use crate::unpoisoned::MutexExt;
@@ -59,12 +55,7 @@ impl WaylandState {
 
     // everything a window needs besides its surface is the same for every role
     pub fn add(&mut self, view: View, output: Option<WlOutput>, role: Role) {
-        // the gpu draws straight into the surface, so it gets libwayland's own pointers
-        let display = self.connection.backend().display_ptr().cast();
-        let surface = role.wl_surface().id().as_ptr().cast();
-
-        let gpu = Gpu::new(display, surface);
-
+        let viewport = self.make_viewport(role.wl_surface());
         let fractional = self.make_fractional(role.wl_surface());
 
         let window = OpenWindow {
@@ -92,9 +83,12 @@ impl WaylandState {
             keyboard_ready: super::ready::KeyboardReady::default(),
             on_lost: None,
 
-            gpu,
+            gpu: None,
+            hidden_buffer: None,
 
             fractional,
+            viewport,
+            viewport_scaled: false,
 
             blur: Blur::new(self.background_effect.clone()),
 
@@ -103,6 +97,10 @@ impl WaylandState {
             compositor: self.compositor.wl_compositor().clone(),
 
             qh: self.qh.clone(),
+
+            hidden_buffers: self.hidden_buffers.clone(),
+
+            connection: self.connection.clone(),
         };
 
         self.windows.push(window);

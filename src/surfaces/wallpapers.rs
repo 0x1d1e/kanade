@@ -588,6 +588,7 @@ pub fn preview(monitor: &Monitor) -> LayerWindow {
         }
     }
 
+    let visible = path.is_some();
     let child: Box<dyn Widget> = match path {
         Some(path) => Box::new(
             Rectangle::new()
@@ -598,7 +599,7 @@ pub fn preview(monitor: &Monitor) -> LayerWindow {
         None => Box::new(Rectangle::new().width(0.0).height(0.0)),
     };
 
-    shell().child(child)
+    shell().visible(visible).child(child)
 }
 
 /*

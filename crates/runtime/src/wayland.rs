@@ -3,6 +3,7 @@ mod compositor;
 pub(crate) mod data_control;
 mod data_device;
 mod effect;
+mod hidden;
 mod idle;
 mod ime;
 mod keyboard;
@@ -55,6 +56,7 @@ use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard::WlKeyboard, wl_surface::WlSurface},
 };
+use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1;
 
 use crate::ipc::IpcHandlers;
@@ -63,13 +65,14 @@ use crate::window::Named;
 use crate::{Cursor, LayerWindow, Modifiers, Monitor};
 use capture::Captures;
 pub use effect::blur_available;
+use hidden::HiddenBuffers;
 use ime::Ime;
 use toplevels::Toplevel;
 
 use surface::{OpenWindow, View};
 
 struct WaylandState {
-    // every window has its own layer surface and gpu, and is dropped before the connection
+    // every window has its own surface and optional gpu, and is dropped before the connection
     windows: Vec<OpenWindow>,
 
     // each of these gets a window on every monitor, including ones plugged in later
@@ -105,6 +108,9 @@ struct WaylandState {
     // both are needed for fractional scales like 1.25, none when the compositor lacks one
     fractional_scale: Option<WpFractionalScaleManagerV1>,
     viewporter: Option<WpViewporter>,
+
+    // shared 1x1 transparent buffer factory for hidden or empty windows without a gpu
+    hidden_buffers: HiddenBuffers,
 
     // the compositor's input method for the focused text input, none without its text-input-v3
     ime: Option<Ime>,
@@ -190,6 +196,10 @@ impl WaylandApp {
 
         let fractional_scale = globals.bind(&qh, 1..=1, ()).ok();
         let viewporter = globals.bind(&qh, 1..=1, ()).ok();
+        let single_pixel_buffer: Option<WpSinglePixelBufferManagerV1> =
+            globals.bind(&qh, 1..=1, ()).ok();
+        let hidden_buffers =
+            HiddenBuffers::new(single_pixel_buffer, Shm::from(shm.wl_shm().clone()));
         let background_effect = globals.bind(&qh, 1..=1, ()).ok();
         let captures = capture::bind(&globals, &qh);
         let capable = captures.is_some();
@@ -224,6 +234,8 @@ impl WaylandApp {
 
             fractional_scale,
             viewporter,
+
+            hidden_buffers,
 
             background_effect,
 
@@ -276,12 +288,11 @@ impl WaylandApp {
 
     pub fn run(&mut self) {
         while self.state.running {
-            self.event_loop
-                .dispatch(None, &mut self.state)
-                .expect("failed to dispatch events");
+            let result = self.event_loop.dispatch(None, &mut self.state);
             if let Some(error) = self.state.connection.protocol_error() {
                 panic!("Wayland connection terminated with protocol error: {error}");
             }
+            result.expect("failed to dispatch events");
         }
     }
 }

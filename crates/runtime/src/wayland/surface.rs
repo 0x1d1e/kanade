@@ -1,11 +1,18 @@
 use std::time::Instant;
 
+use smithay_client_toolkit::reexports::protocols::wp::{
+    fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1,
+    viewporter::client::wp_viewport::WpViewport,
+};
 use smithay_client_toolkit::shell::{
     WaylandSurface, wlr_layer::LayerSurface, xdg::window::Window as XdgWindow,
 };
 use wayland_client::{
-    QueueHandle,
-    protocol::{wl_compositor::WlCompositor, wl_output::WlOutput, wl_surface::WlSurface},
+    Connection, QueueHandle,
+    protocol::{
+        wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_output::WlOutput,
+        wl_surface::WlSurface,
+    },
 };
 
 use crate::changes::Reads;
@@ -17,8 +24,9 @@ use crate::{InputArea, LayerWindow, Monitor, Widget, Window, frame};
 use super::{
     WaylandState,
     effect::Blur,
+    hidden::HiddenBuffers,
     layer::{self, Settings},
-    scale::Fractional,
+    redraw::Clear,
 };
 
 // one surface on screen, with everything it needs to draw and take input
@@ -61,10 +69,15 @@ pub struct OpenWindow {
     pub on_lost: Option<LostHandler>,
 
     // the gpu draws into the surface, so it has to go first when both are dropped
-    pub gpu: Gpu,
+    pub gpu: Option<Gpu>,
+
+    // per-window 1x1 transparent buffer used while hidden or empty without a gpu; destroyed before role
+    pub hidden_buffer: Option<WlBuffer>,
 
     // none at whole scales; dropped before the role, since it belongs to its surface
-    pub fractional: Option<Fractional>,
+    pub fractional: Option<WpFractionalScaleV1>,
+    pub viewport: Option<WpViewport>,
+    pub viewport_scaled: bool,
 
     // blur behind the panes of the window, asked of the compositor as the view says
     pub blur: Blur,
@@ -75,6 +88,26 @@ pub struct OpenWindow {
     pub compositor: WlCompositor,
 
     pub qh: QueueHandle<WaylandState>,
+
+    pub hidden_buffers: HiddenBuffers,
+
+    pub connection: Connection,
+}
+
+impl Drop for OpenWindow {
+    fn drop(&mut self) {
+        self.gpu = None;
+
+        if let Some(buffer) = self.hidden_buffer.take() {
+            buffer.destroy();
+        }
+        if let Some(scale) = self.fractional.take() {
+            scale.destroy();
+        }
+        if let Some(viewport) = self.viewport.take() {
+            viewport.destroy();
+        }
+    }
 }
 
 // what a window is to the compositor: a layer like a bar, or a normal window
@@ -143,7 +176,7 @@ impl OpenWindow {
                 if !visible {
                     if self.configured.is_none() {
                         self.configured = Some((1, 1));
-                        if self.clear_to_hidden() {
+                        if matches!(self.clear_to_hidden(), Clear::Gpu) {
                             crate::graphics::after_frame();
                         }
                         self.width = 0;
