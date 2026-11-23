@@ -4,9 +4,9 @@ use vello::wgpu::{
     AddressMode, BindGroup, BindGroupDescriptor, BindGroupEntry, BindGroupLayout,
     BindGroupLayoutDescriptor, BindGroupLayoutEntry, BindingResource, BindingType, BlendState,
     BufferBindingType, ColorTargetState, ColorWrites, Device, FilterMode, FragmentState,
-    MipmapFilterMode, PipelineLayoutDescriptor, Queue, RenderPipelineDescriptor, Sampler,
-    SamplerBindingType, SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, ShaderStages,
-    Texture, TextureFormat, TextureSampleType, TextureViewDimension, VertexState,
+    MipmapFilterMode, PipelineLayoutDescriptor, Queue, RenderPipeline, RenderPipelineDescriptor,
+    Sampler, SamplerBindingType, SamplerDescriptor, ShaderModuleDescriptor, ShaderSource,
+    ShaderStages, Texture, TextureFormat, TextureSampleType, TextureViewDimension, VertexState,
 };
 
 use crate::graphics::gpu::atlas::Atlas;
@@ -15,7 +15,16 @@ use crate::graphics::image::Bitmap;
 
 use super::Quads;
 
-impl Quads {
+// stateless quad pipeline objects shared by every window on the device
+pub struct QuadsShared {
+    pub pipeline: RenderPipeline,
+    pub inputs: BindGroupLayout,
+    pub picture_inputs: BindGroupLayout,
+    pub sampler: Sampler,
+    pub blank: BindGroup,
+}
+
+impl QuadsShared {
     pub fn new(device: &Device, queue: &Queue) -> Self {
         let inputs = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
             label: None,
@@ -93,9 +102,21 @@ impl Quads {
             inputs,
             picture_inputs,
             sampler,
+            blank,
+        }
+    }
+}
+
+impl Quads {
+    pub fn new(device: &Device, shared: &QuadsShared) -> Self {
+        Self {
+            pipeline: shared.pipeline.clone(),
+            inputs: shared.inputs.clone(),
+            picture_inputs: shared.picture_inputs.clone(),
+            sampler: shared.sampler.clone(),
             atlas: Atlas::new(device),
             pictures: HashMap::new(),
-            blank,
+            blank: shared.blank.clone(),
             waiting: Vec::new(),
             runs: Vec::new(),
             deferred: Vec::new(),

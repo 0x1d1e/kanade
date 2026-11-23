@@ -12,6 +12,7 @@ use super::atlas::Atlas;
 use batch::Deferred;
 
 pub use clip::{Clip, Clips};
+pub use pipeline::QuadsShared;
 
 // how many numbers one quad takes: Quad in quads.wgsl has nine rows of four
 const QUAD_SIZE: usize = 9 * 4;

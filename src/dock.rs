@@ -1211,35 +1211,51 @@ pub fn window(monitor: &Monitor) -> LayerWindow {
         join: None,
     };
 
-    let roles = theme::island();
-    let mut strip = Rectangle::new()
-        .width(strip_at.width)
-        .height(strip_at.height)
-        .radius(radius::CARD)
-        .continuous()
-        .clip()
-        .align_child(Start, Start)
-        .translate(strip_at.x, strip_at.y)
-        .child(pane::layer(pane::Pane {
-            width: strip_at.width,
-            height: strip_at.height,
-            radius: radius::CARD,
-            united: None,
-        }));
+    let visible = items && aside < 1.0;
 
-    strip = strip.border(1.0, roles.outline);
+    let hover = if !visible {
+        Rectangle::new()
+            .width(window_width)
+            .height(window_height)
+            .align_child(Start, Start)
+    } else if shown <= 0.0 {
+        let (target, _) = laid.drawn(None);
+        Rectangle::new()
+            .width(window_width)
+            .height(window_height)
+            .align_child(Start, Start)
+            .child(target)
+    } else {
+        let roles = theme::island();
+        let mut strip = Rectangle::new()
+            .width(strip_at.width)
+            .height(strip_at.height)
+            .radius(radius::CARD)
+            .continuous()
+            .clip()
+            .align_child(Start, Start)
+            .translate(strip_at.x, strip_at.y)
+            .child(pane::layer(pane::Pane {
+                width: strip_at.width,
+                height: strip_at.height,
+                radius: radius::CARD,
+                united: None,
+            }));
 
-    let (target, icons) = laid.drawn(None);
-    let hover = Rectangle::new()
-        .width(window_width)
-        .height(window_height)
-        .align_child(Start, Start)
-        .opacity(1.0 - aside)
-        .child(Stack::new(vec![
-            Box::new(target),
-            Box::new(strip),
-            Box::new(icons),
-        ]));
+        strip = strip.border(1.0, roles.outline);
+
+        let (target, icons) = laid.drawn(None);
+        Rectangle::new()
+            .width(window_width)
+            .height(window_height)
+            .align_child(Start, Start)
+            .opacity(1.0 - aside)
+            .child(Stack::new(vec![
+                Box::new(target),
+                Box::new(strip),
+                Box::new(icons),
+            ]))
+    };
 
     LayerWindow::new()
         .width(window_width)
@@ -1251,11 +1267,11 @@ pub fn window(monitor: &Monitor) -> LayerWindow {
         // the reserving window keeps windows off the strip, so this one may cover its own
         .space(Zone::Ignore)
         .namespace("kanade-dock")
-        .visible(items)
+        .visible(visible)
         // the strip's outline in the window, which the margins offset in the pane's canvas; aside
         // is how far it has faded for the Island, so how much of it shows is the rest
         .blur(pane::blurred(
-            (items
+            (visible
                 && pane::blurs(shown)
                 && pane::blurs(1.0 - aside)
                 && !view::covered(monitor, || IslandService::read().overview()))
@@ -1263,7 +1279,7 @@ pub fn window(monitor: &Monitor) -> LayerWindow {
             (margin.left as f32, margin.top as f32),
         ))
         .input_region(
-            area.filter(|_| items)
+            area.filter(|_| visible)
                 .map(view::input_area)
                 .into_iter()
                 .collect(),

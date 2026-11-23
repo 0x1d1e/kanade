@@ -72,7 +72,7 @@ pub(super) fn configure(surface: &Surface, adapter: &Adapter) -> SurfaceConfigur
         width: 0,
         height: 0,
         present_mode,
-        desired_maximum_frame_latency: 2,
+        desired_maximum_frame_latency: 1,
         alpha_mode,
         view_formats: Vec::new(),
     }

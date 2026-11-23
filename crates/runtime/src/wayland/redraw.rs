@@ -249,12 +249,25 @@ impl OpenWindow {
     fn present(&mut self, renderer: Renderer) -> bool {
         let commands = renderer.finish();
 
-        if self.gpu.is_none()
-            && commands.is_empty()
-            && (self.viewport.is_some() || (self.width == 1 && self.height == 1))
-            && self.attach_hidden_buffer(self.width as i32, self.height as i32)
+        if commands.is_empty() && (self.viewport.is_some() || (self.width == 1 && self.height == 1))
         {
-            return true;
+            if self.hidden_buffer.is_none() {
+                self.hidden_buffer = self.hidden_buffers.create_buffer(&self.qh);
+            }
+
+            if self.hidden_buffer.is_some() {
+                if let Some(mut gpu) = self.gpu.take() {
+                    gpu.release_images();
+                    crate::graphics::drain();
+                    drop(gpu);
+                    crate::graphics::release_pool();
+                    crate::allocator::trim_heap();
+                }
+
+                if self.attach_hidden_buffer(self.width as i32, self.height as i32) {
+                    return true;
+                }
+            }
         }
 
         let (buffer_width, buffer_height) = self.target_buffer_size(self.width, self.height);

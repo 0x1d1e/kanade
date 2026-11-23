@@ -34,10 +34,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use vello::peniko::ImageData;
-use vello::wgpu::{
-    BlendState, CommandEncoder, Device, Queue, Surface, SurfaceConfiguration, Texture,
-    TextureFormat,
-};
+use vello::wgpu::{CommandEncoder, Device, Queue, Surface, SurfaceConfiguration, Texture};
 
 use crate::graphics::image::Bitmap;
 
@@ -82,7 +79,7 @@ pub struct Gpu {
     atlas_seen: u64,
 
     // custom shaders, compiled once and kept by the path they were read from
-    shaders: HashMap<PathBuf, Shader>,
+    shaders: Rc<RefCell<HashMap<PathBuf, Rc<Shader>>>>,
 
     // finished window-sized textures waiting to be reused
     spare: Vec<Texture>,
@@ -91,9 +88,9 @@ pub struct Gpu {
     painted: Vec<Option<painted::Painted>>,
     painting: usize,
 
-    composite: Pass,
-    present: Pass,
-    erase: Pass,
+    composite: Rc<Pass>,
+    present: Rc<Pass>,
+    erase: Rc<Pass>,
 
     frame: FrameEncoder,
 }
@@ -145,24 +142,23 @@ impl Gpu {
     pub fn new(display: *mut c_void, surface: *mut c_void) -> Self {
         let surface = target::create(&shared::instance(), display, surface);
 
+        let shared = shared::get(&surface);
+
+        let config = target::configure(&surface, &shared.adapter);
+
+        let present = shared.present(config.format);
+        let quads = quads::Quads::new(&shared.device, &shared.quads);
+
         let Shared {
-            adapter,
             device,
             queue,
             vello,
             atlas_drops,
-        } = shared::get(&surface);
-
-        let config = target::configure(&surface, &adapter);
-
-        // the canvas and the surface hold premultiplied colors
-        let over = Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING);
-
-        let composite = Pass::new(&device, "composite", TextureFormat::Rgba8Unorm, over);
-        let present = Pass::new(&device, "composite", config.format, None);
-        let erase = cut::erase(&device);
-
-        let quads = quads::Quads::new(&device, &queue);
+            composite,
+            erase,
+            shaders,
+            ..
+        } = shared;
 
         Self {
             device,
@@ -182,7 +178,7 @@ impl Gpu {
             atlas_drops,
             atlas_seen: 0,
 
-            shaders: HashMap::new(),
+            shaders,
             spare: Vec::new(),
 
             painted: Vec::new(),

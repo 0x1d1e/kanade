@@ -1,13 +1,20 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use vello::wgpu::{
-    Adapter, Backends, Device, DeviceDescriptor, DeviceLostReason, Instance, InstanceDescriptor,
-    MemoryHints, Queue, RequestAdapterOptions, Surface,
+    Adapter, Backends, BlendState, Device, DeviceDescriptor, DeviceLostReason, Instance,
+    InstanceDescriptor, MemoryHints, Queue, RequestAdapterOptions, ShaderModule, Surface,
+    TextureFormat,
 };
 
+use super::cut;
+use super::pass::Pass;
+use super::quads::QuadsShared;
+use super::shader::Shader;
 use super::wait::wait;
 
 /*
@@ -25,6 +32,29 @@ pub struct Shared {
 
     // how many times vello dropped its image atlas, which every window's images were in
     pub atlas_drops: Rc<Cell<u64>>,
+
+    passes: ShaderModule,
+    pub composite: Rc<Pass>,
+    pub erase: Rc<Pass>,
+    present: Rc<RefCell<HashMap<TextureFormat, Rc<Pass>>>>,
+    pub quads: Rc<QuadsShared>,
+    pub shaders: Rc<RefCell<HashMap<PathBuf, Rc<Shader>>>>,
+}
+
+impl Shared {
+    pub fn present(&self, format: TextureFormat) -> Rc<Pass> {
+        let mut present = self.present.borrow_mut();
+
+        Rc::clone(present.entry(format).or_insert_with(|| {
+            Rc::new(Pass::new(
+                &self.device,
+                &self.passes,
+                "composite",
+                format,
+                None,
+            ))
+        }))
+    }
 }
 
 // every window draws on the main thread, so thread locals are enough
@@ -88,9 +118,11 @@ fn open(surface: &Surface) -> Shared {
         info.name, info.backend, info.device_type
     );
 
-    // the default reserves memory in blocks of up to 256 MiB, 263 MiB of them unused here
+    // cap Vulkan suballocation blocks (4–16 MiB device, 8 MiB host) instead of 256 MiB defaults
     let (device, queue) = wait(adapter.request_device(&DeviceDescriptor {
-        memory_hints: MemoryHints::MemoryUsage,
+        memory_hints: MemoryHints::Manual {
+            suballocated_device_memory_block_size: 4 * 1024 * 1024..16 * 1024 * 1024,
+        },
         ..DeviceDescriptor::default()
     }))
     .expect("failed to open gpu");
@@ -113,11 +145,31 @@ fn open(surface: &Surface) -> Shared {
         process::exit(1);
     });
 
+    let passes = Pass::module(&device);
+
+    // the canvas holds premultiplied colors
+    let over = Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+    let composite = Rc::new(Pass::new(
+        &device,
+        &passes,
+        "composite",
+        TextureFormat::Rgba8Unorm,
+        over,
+    ));
+    let erase = Rc::new(cut::erase(&device, &passes));
+    let quads = Rc::new(QuadsShared::new(&device, &queue));
+
     Shared {
         adapter,
         device,
         queue,
         vello: Rc::new(RefCell::new(None)),
         atlas_drops: Rc::new(Cell::new(0)),
+        passes,
+        composite,
+        erase,
+        present: Rc::new(RefCell::new(HashMap::new())),
+        quads,
+        shaders: Rc::new(RefCell::new(HashMap::new())),
     }
 }

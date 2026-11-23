@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::Instant;
 
@@ -63,14 +64,20 @@ impl Gpu {
     ) {
         let Material { shader, values } = material;
 
-        // compiled the first time a path is drawn, then kept
-        if !self.shaders.contains_key(shader) {
-            let compiled = Shader::load(&self.device, shader);
+        // compiled the first time a path is drawn, then kept across windows
+        let shader = {
+            let mut shaders = self.shaders.borrow_mut();
 
-            self.shaders.insert(PathBuf::from(shader), compiled);
-        }
+            if let Some(compiled) = shaders.get(shader) {
+                Rc::clone(compiled)
+            } else {
+                let compiled = Rc::new(Shader::load(&self.device, shader));
 
-        let shader = &self.shaders[shader];
+                shaders.insert(PathBuf::from(shader), Rc::clone(&compiled));
+
+                compiled
+            }
+        };
 
         let time = START.elapsed().as_secs_f32();
 
