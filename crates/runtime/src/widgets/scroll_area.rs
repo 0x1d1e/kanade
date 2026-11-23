@@ -1,4 +1,4 @@
-mod offsets;
+pub(crate) mod offsets;
 mod targets;
 
 use super::reveal;

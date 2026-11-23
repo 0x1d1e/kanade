@@ -103,6 +103,10 @@ fn grid(standing: &Standing) -> Vec<Vec<(At, f32)>> {
  * says the Surface is open rather than fading out, so only then does the ring show
  */
 pub fn surface(open: bool, visit: u64, held: bool, standing: Standing) -> Rectangle {
+    if open {
+        recording::prewarm();
+    }
+
     let mut grid = grid(&standing);
     let ring = open
         .then(|| Focus::<At>::read().of(visit, held).ring(&grid))

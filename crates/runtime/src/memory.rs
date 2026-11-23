@@ -67,6 +67,11 @@ pub(crate) fn trim_if_due() -> bool {
 
     crate::graphics::image::forget_unheld();
     crate::graphics::shape::forget_cold();
+    crate::graphics::emoji::forget_cold();
+    if !crate::window::window_open("settings") {
+        crate::widgets::text_input::fields::forget_prefixed("settings ");
+        crate::widgets::scroll_area::offsets::forget_prefixed("settings ");
+    }
     crate::graphics::release_pool();
     if let Some(hook) = RELEASE_HOOK.get() {
         hook();

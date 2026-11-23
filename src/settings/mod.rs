@@ -431,6 +431,50 @@ pub fn close() {
     kanade_runtime::close_window(WINDOW);
 }
 
+pub(crate) fn release_closed() {
+    if kanade_runtime::window_open(WINDOW) {
+        return;
+    }
+
+    niri::clear_inputs_cache();
+    umbriel::clear_inputs_cache();
+    outputs::State::clear_inputs_cache();
+
+    let mut settings = Settings::write();
+    settings.quiet();
+    settings.query = String::new();
+    settings.history = Vec::new();
+    settings.fonts = Vec::new();
+    settings.fonts_loaded = false;
+    settings.fonts_loading = false;
+    settings.fonts_error = None;
+    settings.font_query = String::new();
+    settings.health = Vec::new();
+    settings.health_loaded = false;
+    settings.health_loading = false;
+    settings.login = None;
+    settings.login_loading = false;
+    settings.place.busy = None;
+    settings.place.results = Vec::new();
+    settings.place.said = None;
+    settings.module_query = String::new();
+    settings.niri = Default::default();
+    settings.umbriel = Default::default();
+    if settings.outputs.trial.is_none() {
+        settings.outputs = Default::default();
+    }
+    settings.read = Config::default();
+    settings.below = Config::default();
+    settings.file = toml::Table::new();
+    settings.config = toml::Table::new();
+    settings.unreadable = None;
+    settings.refused = None;
+    settings.error = None;
+    settings.pending = Vec::new();
+    settings.skipped = Vec::new();
+    settings.hovered = HashSet::new();
+}
+
 /*
  * writes the key at `path`, none removing it, and shows the files as they then are; the reload
  * watch applies the write. From a press, on the draw thread

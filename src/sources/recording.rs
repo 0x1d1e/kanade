@@ -2542,18 +2542,21 @@ pub(crate) fn cast_is_ours(session: u64) -> bool {
     window::ours(session)
 }
 
-// pre-warms encoder probing and window pipelines in a background thread so starting a recording does not wait
+// pre-warms encoder probing and window pipelines once in a background thread so starting a recording does not wait
 pub fn prewarm() {
-    let _ = std::thread::Builder::new()
-        .name(String::from("kanade-record-prewarm"))
-        .spawn(|| {
-            let recording = config::get().recording.clone();
-            if let Ok(encoding) = probe::encoding(&recording, false) {
-                let _ = probe::window(encoding, &recording, false);
-            } else {
-                let _ = probe::choice(&recording, false, false);
-            }
-        });
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name(String::from("kanade-record-prewarm"))
+            .spawn(|| {
+                let recording = config::get().recording.clone();
+                if let Ok(encoding) = probe::encoding(&recording, false) {
+                    let _ = probe::window(encoding, &recording, false);
+                } else {
+                    let _ = probe::choice(&recording, false, false);
+                }
+            });
+    });
 }
 
 /*

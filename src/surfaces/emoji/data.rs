@@ -5,7 +5,9 @@
  */
 
 use std::ops::Range;
-use std::sync::LazyLock;
+use std::sync::{Arc, Mutex};
+
+use kanade_runtime::MutexExt;
 
 pub struct Entry {
     pub emoji: &'static emojis::Emoji,
@@ -45,8 +47,10 @@ impl Table {
     }
 }
 
-// the one table, built the first time a search asks for it
-static TABLE: LazyLock<Table> = LazyLock::new(|| {
+// the one table, built on demand and dropped when the Surface closes
+static TABLE: Mutex<Option<Arc<Table>>> = Mutex::new(None);
+
+fn build() -> Table {
     let mut entries: Vec<Entry> = Vec::new();
     let mut groups: Vec<(emojis::Group, Range<usize>)> = Vec::new();
 
@@ -68,10 +72,20 @@ static TABLE: LazyLock<Table> = LazyLock::new(|| {
     }
 
     Table { entries, groups }
-});
+}
 
-pub fn table() -> &'static Table {
-    &TABLE
+pub fn table() -> Arc<Table> {
+    let mut slot = TABLE.locked();
+    if let Some(table) = slot.as_ref() {
+        return Arc::clone(table);
+    }
+    let table = Arc::new(build());
+    *slot = Some(Arc::clone(&table));
+    table
+}
+
+pub fn clear_cache() {
+    *TABLE.locked() = None;
 }
 
 // what a group is called, as its header says it

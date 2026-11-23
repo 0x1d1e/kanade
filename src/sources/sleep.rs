@@ -13,40 +13,38 @@
 //! wakes unlocked, deliberately, as a lock nothing can open is worse than none. `kanade doctor`
 //! names the missing service.
 //!
-//! `src/bus.rs`'s `Bus` cannot hold the fd logind's `Inhibit` hands back, so `systemd-inhibit` holds it
-//! (ADR 0011), through setpriv so it dies with Kanade, as caffeine's does. A holder that ends or
-//! cannot start is taken again with a backoff, and `kanade status` says how it stands. Caffeine is
-//! about idle, not sleep: an asked-for suspend locks with it on too.
+//! logind's `Inhibit` hands back an fd held directly (`OwnedFd`): closing it lets go of the delay
+//! inhibitor at once, and `FD_CLOEXEC` ensures spawned children never inherit it. A failed ask is
+//! retried with backoff, `systemd-logind` restarts (`NameOwnerChanged`) drop any stale fd and
+//! re-acquire at once, and `kanade status` says how it stands. Caffeine is about idle, not sleep:
+//! an asked-for suspend locks with it on too.
 //!
-//! Over Kanade's own zbus connection, not `src/bus.rs`'s `Bus`, which never connects again once the
-//! system bus is lost. A lost bus is connected to again with a backoff; each connection asks logind
-//! whether it is on its way to sleep, as a signal may have been missed in between. Only logind
-//! saying it is not opens the gate: a bus lost, or a logind that does not answer, keeps it as it
-//! was.
+//! Over the shared system bus (`Bus::system()`), which reconnects with backoff when lost; each
+//! connection asks logind whether it is on its way to sleep, as a signal may have been missed in
+//! between. Only logind saying it is not opens the gate: a bus lost, or a logind that does not
+//! answer, keeps it as it was.
 //!
 //! An idle lock is the idle Module's (`crate::idle`, ADR 0047), or an idle daemon's, like hypridle
 //! running `kanade lock`; both honor caffeine's idle inhibitor.
 
-use std::io;
-use std::process::{Child, ChildStdout};
+use std::os::fd::OwnedFd;
 use std::sync::Mutex;
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::thread;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use kanade_runtime::MutexExt;
 
 use zbus::{MatchRule, message::Type};
 
-use super::caffeine::{self, HELD, INHIBIT, READY};
-use super::wake::{self, SETPRIV};
 use crate::backoff::Backoff;
-use crate::bus::{Bus, SignalEvent, Value};
+use crate::bus::{Argument, Bus, SignalEvent, Value};
 use crate::{hooks, lock, supervise};
 
 const LOGIND: &str = "org.freedesktop.login1";
 const PATH: &str = "/org/freedesktop/login1";
 const MANAGER: &str = "org.freedesktop.login1.Manager";
+const DBUS_NAME: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
 
 // logind's own default for `InhibitDelayMaxUSec`, for when it does not say
 const DELAY: Duration = Duration::from_secs(5);
@@ -55,15 +53,12 @@ const DELAY: Duration = Duration::from_secs(5);
 const FIRST: Duration = Duration::from_secs(1);
 const LONGEST: Duration = Duration::from_secs(300);
 
-// a holder that lasted this long was no flapping one, so the next is tried again soon
-const LASTED: Duration = Duration::from_secs(60);
-
-// what the sleep thread hears, from logind and from its holders
+// what the sleep thread hears, from logind and the system bus
 enum Event {
     Sleep(bool),
 
-    // the holder numbered so ended
-    Ended(u64),
+    // logind gained a new unique bus name (restarted while D-Bus stayed up)
+    LogindRestarted,
 
     // the shared system bus disconnected or reconnected
     Disconnected,
@@ -87,18 +82,9 @@ enum Health {
 
 static HEALTH: Mutex<Health> = Mutex::new(Health::Starting);
 
-// a delay inhibitor, held until dropped; a panic that drops it lets go of it too
+// a delay inhibitor, held until dropped; closing the fd lets go of it immediately
 struct Delay {
-    child: Child,
-    serial: u64,
-    since: Instant,
-}
-
-impl Drop for Delay {
-    fn drop(&mut self) {
-        drop(self.child.kill());
-        drop(self.child.wait());
-    }
+    _fd: OwnedFd,
 }
 
 /*
@@ -187,14 +173,6 @@ impl Retry {
         self.at = Some(at);
         at
     }
-
-    // the one held for `lasted` ended at `now`; one that held long was no flapping one
-    fn ended(&mut self, lasted: Duration, now: Instant) -> Instant {
-        if lasted >= LASTED {
-            self.backoff.reset();
-        }
-        self.failed(now)
-    }
 }
 
 pub fn spawn() {
@@ -265,6 +243,31 @@ fn follow() {
         }
     });
 
+    let owner_rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(DBUS_NAME)
+        .expect("valid DBus bus name")
+        .path(DBUS_PATH)
+        .expect("valid DBus path")
+        .interface(DBUS_NAME)
+        .expect("valid DBus interface")
+        .member("NameOwnerChanged")
+        .expect("valid member")
+        .add_arg(LOGIND)
+        .expect("valid arg0")
+        .build();
+    let owner_tell = tell.clone();
+    let _owner_guard = Bus::system().watch_signals(owner_rule, false, move |event| {
+        if let SignalEvent::Signal(signal) = event
+            && let [Value::Text(name), Value::Text(_old), Value::Text(new)] = signal.arguments()
+            && name == LOGIND
+            && !new.is_empty()
+        {
+            return owner_tell.send(Event::LogindRestarted).is_ok();
+        }
+        true
+    });
+
     /*
      * a sleep begun or ended while no run was heard, as after a restart or a lost bus; before any
      * signal is, so one after it is not undone. Not knowing is no wake
@@ -280,7 +283,6 @@ fn follow() {
 
     let mut delay: Option<Delay> = None;
     let mut asleep = false;
-    let mut serial = 0;
     let mut retry = Retry::now(Instant::now());
     let mut relock = Relock::new();
     let mut said = String::new();
@@ -289,9 +291,7 @@ fn follow() {
 
     loop {
         if !asleep && retry.due(Instant::now()) {
-            serial += 1;
-
-            match take(serial, &tell) {
+            match take() {
                 Ok(held) => {
                     delay = Some(held);
                     retry.held();
@@ -413,23 +413,30 @@ fn follow() {
                     retry = Retry::now(Instant::now());
                 }
             }
-            Event::Ended(ended) => {
-                let Some(held) = delay.take_if(|held| held.serial == ended) else {
-                    continue;
-                };
+            Event::LogindRestarted => {
+                delay = None;
+                patience = read_patience();
 
-                let lasted = held.since.elapsed();
-                drop(held);
+                match preparing() {
+                    Some(true) => {
+                        lock::sleeping();
+                        let _ = tell.send(Event::Sleep(true));
+                    }
+                    Some(false) => {
+                        lock::woke();
+                        if asleep {
+                            let _ = tell.send(Event::Sleep(false));
+                        }
+                    }
+                    None => eprintln!(
+                        "kanade: logind does not say whether the machine is on its way to sleep"
+                    ),
+                }
 
-                let now = Instant::now();
-                let at = retry.ended(lasted, now);
-                let why = format!("{INHIBIT} ended");
-                eprintln!(
-                    "kanade: {why}, taking the delay inhibitor again in {:?}",
-                    at - now
-                );
-                health(Health::Missing(why.clone(), at));
-                said = why;
+                if !asleep {
+                    health(Health::Starting);
+                    retry = Retry::now(Instant::now());
+                }
             }
             Event::Disconnected => {
                 health(Health::Lost(
@@ -490,89 +497,22 @@ pub fn preparing() -> Option<bool> {
     }
 }
 
-// a delay inhibitor on sleep, numbered `serial`, held once logind gave it; `tell` hears it end
-fn take(serial: u64, tell: &Sender<Event>) -> Result<Delay, String> {
-    // setpriv says a missing program only once running; without it the inhibitor could outlive
-    // Kanade and delay every sleep for good
-    for program in [INHIBIT, SETPRIV] {
-        if !wake::found(program) {
-            return Err(format!("{program} not found"));
-        }
-    }
+// a delay inhibitor on sleep, held as an OwnedFd from logind until dropped
+fn take() -> Result<Delay, String> {
+    let fd = Bus::system().call_fd(
+        LOGIND,
+        PATH,
+        MANAGER,
+        "Inhibit",
+        &[
+            Argument::from("sleep"),
+            Argument::from("Kanade"),
+            Argument::from("Locking the session before sleep"),
+            Argument::from("delay"),
+        ],
+    )?;
 
-    let arguments = arguments();
-    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-
-    let mut child = wake::hold_lock(INHIBIT, &arguments)
-        .map_err(|error| format!("cannot run {INHIBIT}: {error}"))?;
-
-    // logind answers in milliseconds; a holder silent past `READY` is given up on, so a wedged
-    // logind never stalls this thread past the signals that follow
-    let (ready, held) = mpsc::channel();
-    let out = child.stdout.take();
-    let tell = tell.clone();
-    let read = thread::Builder::new()
-        .name(String::from("sleep inhibit"))
-        .spawn(move || watch(serial, out, &ready, &tell));
-
-    let since = Instant::now();
-    let delay = Delay {
-        child,
-        serial,
-        since,
-    };
-
-    if let Err(error) = read {
-        return Err(format!("cannot follow {INHIBIT}: {error}"));
-    }
-
-    match held.recv_timeout(READY) {
-        Ok(true) => Ok(delay),
-        Ok(false) => {
-            let mut delay = delay;
-            let said = caffeine::last_lines(delay.child.stderr.take());
-
-            Err(caffeine::ended(delay.child.wait(), said)
-                .err()
-                .unwrap_or_else(|| format!("{INHIBIT} ended before it held the inhibitor")))
-        }
-        Err(_) => Err(format!("{INHIBIT} did not hold it within {READY:?}")),
-    }
-}
-
-/*
- * says on `ready` whether the holder `serial` holds, then on `tell` once it ended: its stdout
- * closes only as the holder and its command do
- */
-fn watch(serial: u64, out: Option<ChildStdout>, ready: &Sender<bool>, tell: &Sender<Event>) {
-    let Some(mut out) = out else {
-        let _ = ready.send(false);
-        return;
-    };
-
-    // not heard once given up on
-    let holds = caffeine::holds(Some(&mut out));
-    let _ = ready.send(holds);
-
-    if holds {
-        drop(io::copy(&mut out, &mut io::sink()));
-        let _ = tell.send(Event::Ended(serial));
-    }
-}
-
-// a delay inhibitor on sleep, held by its command, which says `HELD`, then sleeps for good
-fn arguments() -> Vec<String> {
-    [
-        "--what=sleep",
-        "--who=Kanade",
-        "--why=Locking the session before sleep",
-        "--mode=delay",
-        "sh",
-        "-c",
-        &format!("echo {HELD}; exec sleep infinity"),
-    ]
-    .map(String::from)
-    .to_vec()
+    Ok(Delay { _fd: fd })
 }
 
 // how long logind waits on a delay inhibitor before it sleeps anyway, asked once a run

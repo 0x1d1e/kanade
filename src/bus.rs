@@ -966,6 +966,42 @@ impl Bus {
         })
     }
 
+    /// Calls a D-Bus method that returns a single file descriptor, marking it `FD_CLOEXEC`.
+    pub fn call_fd(
+        &self,
+        destination: &str,
+        path: &str,
+        interface: &str,
+        method: &str,
+        arguments: &[Argument],
+    ) -> Result<std::os::fd::OwnedFd, String> {
+        let Some((connection, _)) = self.which.manager().connection() else {
+            return Err(String::from("no bus"));
+        };
+
+        let reply = if arguments.is_empty() {
+            connection.call_method(Some(destination), path, Some(interface), method, &())
+        } else {
+            connection.call_method(
+                Some(destination),
+                path,
+                Some(interface),
+                method,
+                &body(arguments),
+            )
+        };
+
+        let reply = reply.map_err(|error| error.to_string())?;
+        let fd = reply
+            .body()
+            .deserialize::<zbus::zvariant::OwnedFd>()
+            .map_err(|error| error.to_string())?;
+        let fd: std::os::fd::OwnedFd = fd.into();
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)
+            .map_err(|error| error.to_string())?;
+        Ok(fd)
+    }
+
     pub fn property(&self, destination: &str, path: &str, interface: &str, name: &str) -> Value {
         self.call(
             destination,

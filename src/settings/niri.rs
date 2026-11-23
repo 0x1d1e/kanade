@@ -1416,6 +1416,11 @@ pub fn input(item: &Item) -> &'static str {
     })
 }
 
+pub(crate) fn clear_inputs_cache() {
+    LOOKED.set(u64::MAX);
+    SYNCED.with_borrow_mut(|synced| *synced = HashMap::new());
+}
+
 /// Sets a text input to what the file gives when that is not what it was last set from, or its
 /// row had a job or a refusal since: an input being typed in, of a row nothing happened to, is left
 /// as it is. On the draw thread, which the inputs live on; the view calls it before it builds them.

@@ -1,5 +1,5 @@
 mod field;
-mod fields;
+pub(crate) mod fields;
 mod targets;
 
 pub use field::single_line;

@@ -1,7 +1,7 @@
 mod cap;
 mod color;
 pub mod continuous;
-mod emoji;
+pub(crate) mod emoji;
 pub mod font;
 mod geometry;
 mod gpu;

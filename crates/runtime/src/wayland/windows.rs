@@ -228,6 +228,7 @@ impl WaylandState {
             crate::graphics::drain();
             crate::graphics::release_pool();
             crate::allocator::trim_heap();
+            crate::memory::release_visit();
         }
     }
 

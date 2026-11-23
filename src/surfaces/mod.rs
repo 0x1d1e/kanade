@@ -41,12 +41,14 @@ pub mod window;
 
 pub fn release_visit() {
     crate::icon::clear_cache();
+    emoji::data::clear_cache();
     emoji::picture::clear_cache();
     calendar::clear_cache();
     clipboard::clear_cache();
     launcher::clear_cache();
     keys::clear_cache();
     wallpapers::clear_cache();
+    crate::settings::release_closed();
 }
 
 /*

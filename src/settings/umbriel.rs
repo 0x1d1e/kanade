@@ -767,6 +767,11 @@ pub fn input(item: &Item) -> &'static str {
     })
 }
 
+pub(crate) fn clear_inputs_cache() {
+    LOOKED.set(u64::MAX);
+    SYNCED.with_borrow_mut(|synced| *synced = HashMap::new());
+}
+
 pub fn sync_inputs(state: &State) {
     if LOOKED.get() == state.generation {
         return;

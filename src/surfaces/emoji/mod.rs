@@ -428,10 +428,11 @@ fn layout(emoji: &[&'static emojis::Emoji], listed: &[Listed], recents: usize) -
 
     // a title stands where its group starts; a row ends at a group transition
     let mut group: Option<usize> = None;
+    let table = data::table();
 
     for (start, end) in row_ranges(listed) {
         if let Some(of) = listed[start].group.filter(|of| group != Some(*of)) {
-            let (each, _) = &data::table().groups[of];
+            let (each, _) = &table.groups[of];
 
             lines.push(Line {
                 kind: Kind::Title(data::title(*each)),
@@ -895,7 +896,8 @@ mod tests {
     fn a_search_matches_every_term_in_a_name_or_a_shortcode() {
         let terms = data::terms("thumbs up");
         let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
-        let thumbs = data::table()
+        let table = data::table();
+        let thumbs = table
             .entries
             .iter()
             .find(|entry| entry.emoji.as_str() == "\u{1f44d}")

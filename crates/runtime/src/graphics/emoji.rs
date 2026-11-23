@@ -62,6 +62,10 @@ pub fn picture(face: &Face, id: GlyphId) -> Option<Arc<Picture>> {
     built
 }
 
+pub(crate) fn forget_cold() {
+    PICTURES.with_borrow_mut(|pictures| *pictures = HashMap::new());
+}
+
 fn read(face: &Face, id: GlyphId) -> Option<Picture> {
     let raster = face.glyph_raster_image(id, PIXELS)?;
 

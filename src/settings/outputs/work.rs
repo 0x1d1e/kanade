@@ -182,6 +182,13 @@ impl State {
         self.generation += 1;
     }
 
+    pub(crate) fn clear_inputs_cache() {
+        LOOKED.set(u64::MAX);
+        TYPED.with_borrow_mut(|typed| *typed = HashMap::new());
+        SYNCED.with_borrow_mut(|synced| *synced = HashMap::new());
+        FORCED.with_borrow_mut(|forced| *forced = HashMap::new());
+    }
+
     fn publish(
         &mut self,
         monitors: Vec<Monitor>,

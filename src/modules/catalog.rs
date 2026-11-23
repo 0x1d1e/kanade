@@ -1372,12 +1372,10 @@ notifications dnd on until <HH:MM>
                 _ => Err(Unparsed::Usage),
             },
         }],
-        // a paused window recording hears its window close; a session an earlier run left is stopped;
-        // prewarm window pipelines as well as encoder choices in the background thread spawned at startup
+        // a paused window recording hears its window close; a session an earlier run left is stopped
         start: |app| {
             niri::on_windows(recording::heard);
             recording::reclaim();
-            recording::prewarm();
             capture::region::spawn();
             capture::annotate::spawn();
             app.window_per_monitor(capture::region::window)
@@ -1761,14 +1759,6 @@ notifications dnd on until <HH:MM>
             Need {
                 on: Provider::SystemService("org.freedesktop.login1"),
                 without: "no locking again after a crash while locked, nor before sleep",
-            },
-            Need {
-                on: Provider::Program(caffeine::INHIBIT),
-                without: "sleep may come before the lock",
-            },
-            Need {
-                on: Provider::Program(wake::SETPRIV),
-                without: "sleep may come before the lock",
             },
             Need {
                 on: Provider::Program(wallpaper::AWWW),
