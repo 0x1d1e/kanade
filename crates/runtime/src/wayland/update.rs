@@ -3,7 +3,7 @@ use wayland_client::{
     protocol::wl_region::{self, WlRegion},
 };
 
-use crate::{InputArea, LayerWindow, WindowSize, ui_scale};
+use crate::{InputArea, LayerWindow, ui_scale};
 
 use super::{
     WaylandState,
@@ -113,41 +113,20 @@ impl OpenWindow {
             layer::apply(surface, settings);
         }
 
-        let full = matches!(
-            self.role,
-            Role::Layer { settings, .. }
-                if settings.width == WindowSize::Full || settings.height == WindowSize::Full
-        );
-
         // Present a 1x1 transparent frame to clear visual contents without unmapping.
         // Keeping the surface mapped with exclusive zone 0, empty input region, and size 1x1
         // completely avoids Smithay's unmap configure reset race (wrong configure serial).
-        if full {
-            if let Some(mut gpu) = self.gpu.take() {
-                gpu.release_images();
-                crate::graphics::drain();
-                drop(gpu);
-                if matches!(self.clear_to_hidden(), Clear::Skipped) {
-                    self.role.commit();
-                }
-                crate::graphics::release_pool();
-                crate::allocator::trim_heap();
-            } else if matches!(self.clear_to_hidden(), Clear::Skipped) {
+        if let Some(mut gpu) = self.gpu.take() {
+            gpu.release_images();
+            crate::graphics::drain();
+            drop(gpu);
+            if matches!(self.clear_to_hidden(), Clear::Skipped) {
                 self.role.commit();
             }
-        } else {
-            let cleared = self.clear_to_hidden();
-            if matches!(cleared, Clear::Skipped) {
-                self.role.commit();
-            }
-
-            if let Some(gpu) = &mut self.gpu {
-                gpu.release_images();
-            }
-
-            if matches!(cleared, Clear::Gpu) {
-                crate::graphics::after_frame();
-            }
+            crate::graphics::release_pool();
+            crate::allocator::trim_heap();
+        } else if matches!(self.clear_to_hidden(), Clear::Skipped) {
+            self.role.commit();
         }
 
         // 0 dimensions while hidden gate drawing until configured again

@@ -9,6 +9,7 @@
 //! nothing. A camera an app opens directly (`/dev/video*`) bypasses PipeWire and is not seen.
 
 use std::collections::{BTreeSet, HashMap};
+#[cfg(test)]
 use std::io::{self, BufRead};
 use std::thread;
 
@@ -16,8 +17,7 @@ use kanade_runtime::service::Service;
 
 use super::json::Json;
 use super::niri::{self, Acted, Niri, Target};
-use super::pipewire::{self, DUMP, LINK, NODE, Object};
-use super::wake;
+use super::pipewire::{self, LINK, NODE, Object};
 use crate::supervise;
 
 // what captures now, as the privacy cluster and the Controls Surface show it
@@ -222,18 +222,18 @@ impl Graph {
 pub fn follow() {
     // kept across a run that panicked, so the next one clears what no longer captures
     let mut shown = None;
+    let mut graph = Graph::default();
 
-    let stop = wake::Stop::default();
+    let error = pipewire::follow(|batch| match batch {
+        Some(objects) => apply_batch(&mut graph, objects, &mut shown, &mut show),
+        None => {
+            graph = Graph::default();
 
-    let error = wake::run(DUMP, pipewire::MONITOR, &stop, |output| {
-        let lost = watch(output, &mut shown, &mut show);
-
-        // nobody can say any more whether something captures
-        if shown.take().is_some() {
-            show(None);
+            // nobody can say any more whether something captures
+            if shown.take().is_some() {
+                show(None);
+            }
         }
-
-        lost
     });
 
     // nothing stops it
@@ -247,6 +247,7 @@ pub fn follow() {
 
 // follows pw-dump until its output ends, writing what changes the Sensors, so the graph changing
 // otherwise wakes nothing; returns why it ended
+#[cfg(test)]
 fn watch(
     lines: impl BufRead,
     shown: &mut Option<Sensors>,
@@ -255,17 +256,26 @@ fn watch(
     let mut graph = Graph::default();
 
     pipewire::prints(lines, |objects| {
-        for object in objects {
-            graph.apply(object);
-        }
-
-        let sensors = graph.sensors();
-
-        if sensors != *shown {
-            show(sensors.as_ref());
-            *shown = sensors;
-        }
+        apply_batch(&mut graph, objects, shown, show);
     })
+}
+
+fn apply_batch(
+    graph: &mut Graph,
+    objects: &[Json],
+    shown: &mut Option<Sensors>,
+    show: &mut impl FnMut(Option<&Sensors>),
+) {
+    for object in objects {
+        graph.apply(object);
+    }
+
+    let sensors = graph.sensors();
+
+    if sensors != *shown {
+        show(sensors.as_ref());
+        *shown = sensors;
+    }
 }
 
 fn show(sensors: Option<&Sensors>) {

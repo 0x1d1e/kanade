@@ -1,5 +1,6 @@
 //! What each output's lock screen shows, as `kanade-lock` draws it: fonts, face and wallpaper.
 
+use std::cell::OnceCell;
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -142,9 +143,10 @@ fn fonts() -> &'static Fonts {
         }
 
         let family = family();
-        let fontconfig = Fontconfig::new();
+        let fontconfig = OnceCell::new();
         let matched = |family: &str, weight| {
             fontconfig
+                .get_or_init(Fontconfig::new)
                 .as_ref()
                 .and_then(|fontconfig| font(fontconfig, family, weight))
         };

@@ -9,6 +9,7 @@
 //! at that id.
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::io::{self, BufRead};
 use std::sync::Mutex;
 use std::thread;
@@ -469,19 +470,19 @@ fn default_name(value: &Json) -> Option<String> {
 pub fn follow() {
     // kept across a run that panicked, so the next one clears what is gone
     let mut shown = Mixer::default();
+    let mut graph = Graph::default();
 
-    let stop = wake::Stop::default();
+    let error = pipewire::follow(|batch| match batch {
+        Some(objects) => apply_batch(&mut graph, objects, &mut reread, &mut shown, &mut show),
+        None => {
+            graph = Graph::default();
 
-    let error = wake::run(DUMP, pipewire::MONITOR, &stop, |output| {
-        let lost = watch(output, &mut reread, &mut shown, &mut show);
-
-        // nobody can say any more what plays
-        if shown != Mixer::default() {
-            shown = Mixer::default();
-            show(&shown);
+            // nobody can say any more what plays
+            if shown != Mixer::default() {
+                shown = Mixer::default();
+                show(&shown);
+            }
         }
-
-        lost
     });
 
     // nothing stops it
@@ -498,6 +499,7 @@ pub fn follow() {
  * otherwise, like a link or a client, writes nothing; returns why it ended. `reread` prints one
  * object of the graph whole
  */
+#[cfg(test)]
 fn watch(
     lines: impl BufRead,
     reread: &mut impl FnMut(u64) -> Result<String, String>,
@@ -507,26 +509,36 @@ fn watch(
     let mut graph = Graph::default();
 
     pipewire::prints(lines, |objects| {
-        for object in objects {
-            graph.apply(object);
-        }
-
-        if std::mem::take(&mut graph.reread)
-            && let Some(defaults) = graph.defaults
-        {
-            match reread(defaults) {
-                Ok(text) => graph.reread_defaults(&text),
-                Err(why) => eprintln!("kanade: default devices may be stale: {why}"),
-            }
-        }
-
-        let mixer = graph.mixer();
-
-        if mixer != *shown {
-            show(&mixer);
-            *shown = mixer;
-        }
+        apply_batch(&mut graph, objects, reread, shown, show);
     })
+}
+
+fn apply_batch(
+    graph: &mut Graph,
+    objects: &[Json],
+    reread: &mut impl FnMut(u64) -> Result<String, String>,
+    shown: &mut Mixer,
+    show: &mut impl FnMut(&Mixer),
+) {
+    for object in objects {
+        graph.apply(object);
+    }
+
+    if std::mem::take(&mut graph.reread)
+        && let Some(defaults) = graph.defaults
+    {
+        match reread(defaults) {
+            Ok(text) => graph.reread_defaults(&text),
+            Err(why) => eprintln!("kanade: default devices may be stale: {why}"),
+        }
+    }
+
+    let mixer = graph.mixer();
+
+    if mixer != *shown {
+        show(&mixer);
+        *shown = mixer;
+    }
 }
 
 // the defaults' metadata whole, which waits for pw-dump on the follower's thread

@@ -11,6 +11,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
@@ -21,6 +22,8 @@ use crate::bus::{Argument, Bus};
 use crate::config::{self, Backend};
 use crate::sources::ddc::{self, Monitor, Reading};
 use crate::sources::niri::Niri;
+use crate::sources::uevent;
+use crate::sources::wake::Message;
 
 const BACKLIGHTS: &str = "/sys/class/backlight";
 
@@ -100,10 +103,75 @@ impl Service for Brightness {
     const LISTENS: bool = true;
 
     fn listen() {
+        if Self::read().path.is_some() {
+            Self::listen_backlight();
+        } else {
+            Self::listen_ddc();
+        }
+    }
+}
+
+impl Brightness {
+    fn refresh() {
+        let mut service = Self::write();
+
+        // a poll that found nothing new redraws nothing
+        if !service.update() {
+            service.quiet();
+        }
+    }
+
+    fn listen_backlight() {
+        let (send, recv) = mpsc::channel();
+        let _subscription = uevent::subscribe("backlight", send);
+        let mut up = false;
+
         loop {
-            thread::sleep(Self::interval());
+            let message = if up {
+                recv.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                recv.recv_timeout(Self::interval())
+            };
+
+            let refresh = match message {
+                Ok(Message::Up) => {
+                    up = true;
+                    drain_uevents(&recv, &mut up);
+                    true
+                }
+                Ok(Message::Announced) => {
+                    drain_uevents(&recv, &mut up);
+                    true
+                }
+                Ok(Message::Down) => {
+                    up = false;
+                    false
+                }
+                Err(RecvTimeoutError::Timeout) => true,
+                Err(RecvTimeoutError::Disconnected) => {
+                    up = false;
+                    thread::sleep(Self::interval());
+                    true
+                }
+            };
+
+            if refresh {
+                Self::refresh();
+            }
+        }
+    }
+
+    fn listen_ddc() {
+        const IDLE: Duration = Duration::from_secs(10);
+
+        loop {
+            let empty = Self::read().screens.is_empty();
+            thread::sleep(if empty { IDLE } else { Self::interval() });
 
             let mut service = Self::write();
+            if empty && service.screens.is_empty() {
+                service.polls = RESCAN - 1;
+            }
 
             // a poll that found nothing new redraws nothing
             if !service.update() {
@@ -111,9 +179,7 @@ impl Service for Brightness {
             }
         }
     }
-}
 
-impl Brightness {
     pub fn present(&self) -> bool {
         self.path.is_some() || self.screen().is_some_and(|screen| screen.reading.is_some())
     }
@@ -211,6 +277,16 @@ impl Brightness {
         drop(write);
 
         worker::run_latest(BACKLIGHT, move || write_level(percent));
+    }
+}
+
+fn drain_uevents(recv: &Receiver<Message>, up: &mut bool) {
+    while let Ok(message) = recv.try_recv() {
+        match message {
+            Message::Up => *up = true,
+            Message::Down => *up = false,
+            Message::Announced => {}
+        }
     }
 }
 
