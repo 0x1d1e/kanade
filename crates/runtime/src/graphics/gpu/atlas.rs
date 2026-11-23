@@ -207,6 +207,16 @@ impl Atlas {
         self.texture.as_ref().unwrap_or(&self.blank)
     }
 
+    pub(super) fn reset_cold(&mut self) {
+        if self.size > INITIAL_SIZE {
+            self.size = INITIAL_SIZE;
+            self.texture = None;
+            self.letters.clear();
+            self.letters.shrink_to_fit();
+            self.rows = Rows::default();
+        }
+    }
+
     fn start(&mut self, device: &Device) -> &Texture {
         let size = self.size;
         self.texture.get_or_insert_with(|| {

@@ -100,6 +100,7 @@ fn main() -> ExitCode {
     }
     modules::start(theme::font(App::new()))
         .on_key_release(surfaces::confirm::release)
+        .on_release(surfaces::release_visit)
         .run();
 
     // a cast niri holds on Kanade's behalf ends with it, rather than with the next start's reclaim

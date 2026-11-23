@@ -27,6 +27,10 @@ type Pictures = HashMap<&'static str, Option<Arc<Bitmap>>>;
 
 static PICTURES: LazyLock<Mutex<Pictures>> = LazyLock::new(Mutex::default);
 
+pub fn clear_cache() {
+    *PICTURES.locked() = HashMap::new();
+}
+
 fn remember(key: &'static str, picture: Option<Arc<Bitmap>>) {
     let mut pictures = PICTURES.locked();
     if pictures.len() >= PICTURES_LIMIT && !pictures.contains_key(key) {

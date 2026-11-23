@@ -18,7 +18,7 @@ use std::{env, fs};
 
 use kanade_runtime::MutexExt;
 
-use super::uevent;
+use super::{pulse, uevent};
 use crate::backoff::Backoff;
 use crate::{clock, supervise};
 
@@ -593,6 +593,7 @@ pub struct Wakes {
     // so a source that restarts does not leave its old announcers running for nobody
     stops: Vec<Stop>,
     _uevents: Vec<uevent::Subscription>,
+    _pulse: Option<pulse::Subscription>,
 
     // announcers not running; down until they first start
     down: usize,
@@ -603,8 +604,26 @@ pub struct Wakes {
 
 impl Wakes {
     pub fn watch(pace: Pace, announcers: Vec<Announcer>, uevents: &[&'static str]) -> Wakes {
+        Self::watch_sources(pace, announcers, uevents, false)
+    }
+
+    pub fn watch_pulse(
+        pace: Pace,
+        announcers: Vec<Announcer>,
+        uevents: &[&'static str],
+        pulse: bool,
+    ) -> Wakes {
+        Self::watch_sources(pace, announcers, uevents, pulse)
+    }
+
+    fn watch_sources(
+        pace: Pace,
+        announcers: Vec<Announcer>,
+        uevents: &[&'static str],
+        pulse: bool,
+    ) -> Wakes {
         let (send, messages) = mpsc::channel();
-        let down = announcers.len() + uevents.len();
+        let down = announcers.len() + uevents.len() + usize::from(pulse);
         let mut stops = Vec::new();
         let mut subscriptions = Vec::with_capacity(uevents.len());
 
@@ -622,11 +641,14 @@ impl Wakes {
             subscriptions.push(uevent::subscribe(subsystem, send.clone()));
         }
 
+        let pulse = pulse.then(|| pulse::subscribe(send));
+
         Wakes {
             pace,
             messages,
             stops,
             _uevents: subscriptions,
+            _pulse: pulse,
             down,
             settling: Instant::now() + pace.settle,
         }

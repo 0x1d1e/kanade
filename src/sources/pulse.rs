@@ -5,9 +5,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Mutex;
+use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
 
+use kanade_runtime::MutexExt;
 use kanade_runtime::service::Service;
 use kanade_runtime::worker::{self, Key};
 use libpulse_binding::callbacks::ListResult;
@@ -16,6 +19,8 @@ use libpulse_binding::context::{Context, FlagSet, State};
 use libpulse_binding::mainloop::standard::{IterateResult, Mainloop};
 use libpulse_binding::operation::{self, Operation};
 use libpulse_binding::volume::{ChannelVolumes, Volume};
+
+use super::wake::Message;
 
 #[derive(Default)]
 pub struct Audio {
@@ -40,15 +45,40 @@ impl Service for Audio {
     }
 
     fn update(&mut self) -> bool {
+        match Connection::open() {
+            Some(mut connection) => self.update_from(&mut connection),
+            None => self.apply(Level::default(), Level::default()),
+        }
+    }
+
+    const LISTENS: bool = true;
+
+    // the sound server also announces changes to devices nothing shows
+    fn listen() {
+        watch(|connection| {
+            let mut audio = Self::write();
+
+            if !audio.update_from(connection) {
+                audio.quiet();
+            }
+        });
+    }
+}
+
+impl Audio {
+    fn update_from(&mut self, connection: &mut Connection) -> bool {
+        let output = read_on(connection, Device::Output);
+        let input = read_on(connection, Device::Input);
+        self.apply(output, input)
+    }
+
+    fn apply(&mut self, output: Level, input: Level) -> bool {
         let before = (
             self.volume,
             self.muted,
             self.microphone_volume,
             self.microphone_muted,
         );
-
-        let output = read(Device::Output);
-        let input = read(Device::Input);
 
         self.volume = output.volume;
         self.muted = output.muted;
@@ -62,19 +92,6 @@ impl Service for Audio {
             self.microphone_volume,
             self.microphone_muted,
         ) != before
-    }
-
-    const LISTENS: bool = true;
-
-    // the sound server also announces changes to devices nothing shows
-    fn listen() {
-        watch(|| {
-            let mut audio = Self::write();
-
-            if !audio.update() {
-                audio.quiet();
-            }
-        });
     }
 }
 
@@ -312,16 +329,18 @@ fn with_connection<T: Default>(work: impl FnOnce(&mut Connection) -> T) -> T {
 }
 
 fn read(device: Device) -> Level {
-    with_connection(|connection| {
-        let Some(levels) = connection.levels(device) else {
-            return Level::default();
-        };
+    with_connection(|connection| read_on(connection, device))
+}
 
-        Level {
-            volume: percent(levels.volumes.avg()),
-            muted: levels.muted,
-        }
-    })
+fn read_on(connection: &mut Connection, device: Device) -> Level {
+    let Some(levels) = connection.levels(device) else {
+        return Level::default();
+    };
+
+    Level {
+        volume: percent(levels.volumes.avg()),
+        muted: levels.muted,
+    }
 }
 
 fn set(device: Device, volume: u8) {
@@ -360,12 +379,113 @@ fn set_muted(device: Device, muted: bool) {
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServerStatus {
+    Down,
+    Up,
+}
+
+struct Subscriber {
+    id: u64,
+    send: Sender<Message>,
+}
+
+struct Subscribers {
+    status: ServerStatus,
+    next_id: u64,
+    list: Vec<Subscriber>,
+}
+
+impl Subscribers {
+    const fn new() -> Self {
+        Self {
+            status: ServerStatus::Down,
+            next_id: 1,
+            list: Vec::new(),
+        }
+    }
+
+    fn subscribe(&mut self, send: Sender<Message>) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+
+        if self.status == ServerStatus::Up {
+            let _ = send.send(Message::Up);
+        }
+
+        self.list.push(Subscriber { id, send });
+        id
+    }
+
+    fn unsubscribe(&mut self, id: u64) {
+        self.list.retain(|subscriber| subscriber.id != id);
+    }
+
+    fn up(&mut self) {
+        if self.status != ServerStatus::Up {
+            self.status = ServerStatus::Up;
+            for subscriber in &self.list {
+                let _ = subscriber.send.send(Message::Up);
+            }
+        }
+    }
+
+    fn down(&mut self) {
+        if self.status == ServerStatus::Up {
+            self.status = ServerStatus::Down;
+            for subscriber in &self.list {
+                let _ = subscriber.send.send(Message::Down);
+            }
+        }
+    }
+
+    fn announced(&self) {
+        for subscriber in &self.list {
+            let _ = subscriber.send.send(Message::Announced);
+        }
+    }
+}
+
+static SUBSCRIBERS: Mutex<Subscribers> = Mutex::new(Subscribers::new());
+
+/// Unsubscribes a PulseAudio wake listener on drop.
+pub(super) struct Subscription {
+    id: u64,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        SUBSCRIBERS.locked().unsubscribe(self.id);
+    }
+}
+
+/// Subscribes `send` to PulseAudio server connection and device-change announcements.
+pub(super) fn subscribe(send: Sender<Message>) -> Subscription {
+    let id = SUBSCRIBERS.locked().subscribe(send);
+    Subscription { id }
+}
+
+struct UpGuard;
+
+impl UpGuard {
+    fn enter() -> Self {
+        SUBSCRIBERS.locked().up();
+        Self
+    }
+}
+
+impl Drop for UpGuard {
+    fn drop(&mut self) {
+        SUBSCRIBERS.locked().down();
+    }
+}
+
 /*
  * calls changed after every change to an output, an input or the
- * default choice, and never returns; it keeps its own
- * connection, so changed can still use read()
+ * default choice, and never returns; it passes its own connection
+ * so changed reads on it without opening a second TLS connection
  */
-fn watch(mut changed: impl FnMut()) {
+fn watch(mut changed: impl FnMut(&mut Connection)) {
     loop {
         if let Some(connection) = Connection::open() {
             follow(connection, &mut changed);
@@ -377,7 +497,7 @@ fn watch(mut changed: impl FnMut()) {
 }
 
 // returns once the connection breaks
-fn follow(mut connection: Connection, changed: &mut impl FnMut()) {
+fn follow(mut connection: Connection, changed: &mut impl FnMut(&mut Connection)) {
     let dirty = Rc::new(Cell::new(false));
     let marked = Rc::clone(&dirty);
 
@@ -394,18 +514,33 @@ fn follow(mut connection: Connection, changed: &mut impl FnMut()) {
     connection.context.subscribe(interests, |_| {});
 
     // a new connection may come after a restart that changed the levels
-    changed();
+    changed(&mut connection);
+    let _up = UpGuard::enter();
 
     while connection.iterate() {
-        if dirty.replace(false) {
-            changed();
+        while dirty.replace(false) {
+            changed(&mut connection);
+            SUBSCRIBERS.locked().announced();
         }
     }
 }
 
 struct Connection {
-    mainloop: Mainloop,
+    // Drop `context` before `mainloop`: libpulse's `pa_context_unref` calls into `pa_mainloop_api`.
     context: Context,
+    mainloop: Mainloop,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.context.set_subscribe_callback(None);
+        if matches!(
+            self.context.get_state(),
+            State::Connecting | State::Authorizing | State::SettingName | State::Ready
+        ) {
+            self.context.disconnect();
+        }
+    }
 }
 
 impl Connection {
@@ -417,7 +552,7 @@ impl Connection {
 
         context.connect(None, FlagSet::NOFLAGS, None).ok()?;
 
-        let mut connection = Self { mainloop, context };
+        let mut connection = Self { context, mainloop };
 
         loop {
             if !connection.iterate() {
@@ -510,4 +645,46 @@ fn level(percent: u8) -> Volume {
     let normal = Volume::NORMAL.0;
 
     Volume(u32::from(percent) * normal / 100)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn subscribers_track_up_announced_down_and_unsubscribe() {
+        let mut subscribers = Subscribers::new();
+        let (tx1, rx1) = mpsc::channel();
+        let id1 = subscribers.subscribe(tx1);
+        assert!(rx1.try_recv().is_err());
+
+        subscribers.up();
+        assert!(matches!(rx1.try_recv(), Ok(Message::Up)));
+
+        // Late subscriber receives Up immediately when already Up.
+        let (tx2, rx2) = mpsc::channel();
+        let id2 = subscribers.subscribe(tx2);
+        assert!(matches!(rx2.try_recv(), Ok(Message::Up)));
+
+        subscribers.announced();
+        assert!(matches!(rx1.try_recv(), Ok(Message::Announced)));
+        assert!(matches!(rx2.try_recv(), Ok(Message::Announced)));
+
+        subscribers.unsubscribe(id2);
+        subscribers.down();
+        assert!(matches!(rx1.try_recv(), Ok(Message::Down)));
+        assert!(rx2.try_recv().is_err());
+
+        subscribers.unsubscribe(id1);
+    }
+
+    #[test]
+    fn connection_drop_orders_context_before_mainloop() {
+        let mainloop = Mainloop::new().expect("mainloop");
+        let mut context = Context::new(&mainloop, "kanade-test").expect("context");
+        context.set_subscribe_callback(Some(Box::new(|_, _, _| {})));
+        drop(Connection { context, mainloop });
+    }
 }

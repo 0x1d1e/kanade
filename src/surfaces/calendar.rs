@@ -349,6 +349,13 @@ impl Service for Expansion {
     fn listen() {}
 }
 
+pub(super) fn clear_cache() {
+    let mut exp = Expansion::write();
+    exp.of = None;
+    exp.month = Arc::default();
+    exp.quiet();
+}
+
 // a month asked for: the calendars' generation, which run of reads, with files or without, they
 // are of, and where its grid starts
 #[derive(Debug, Clone, Copy, PartialEq)]

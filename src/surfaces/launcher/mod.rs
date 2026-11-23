@@ -1138,6 +1138,10 @@ struct Inputs {
 
 static MEMO: LazyLock<Mutex<Memo>> = LazyLock::new(Mutex::default);
 
+pub(super) fn clear_cache() {
+    *MEMO.locked() = Memo::default();
+}
+
 /*
  * what was ranked is dropped, so the next draw ranks again. Called from a watcher: what a Service
  * was written with is not always what a ranking's inputs show, and the writes that leave them equal

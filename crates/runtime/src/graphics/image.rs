@@ -367,10 +367,9 @@ impl Loader {
         }
     }
 
-    // drops every unheld full-size entry while preserving held bitmaps, loads in flight, and thumbnails
-    fn forget_unheld_full(&mut self) {
+    fn forget_unheld_matching(&mut self, include_thumbnails: bool) {
         self.entries.retain(|(_, cover, _), entry| {
-            if cover.is_some() {
+            if !include_thumbnails && cover.is_some() {
                 return true;
             }
 
@@ -380,6 +379,16 @@ impl Loader {
                 Slot::Loading => true,
             }
         });
+    }
+
+    // drops every unheld full-size entry while preserving held bitmaps, loads in flight, and thumbnails
+    fn forget_unheld_full(&mut self) {
+        self.forget_unheld_matching(false);
+    }
+
+    // drops every unheld entry (full-size and thumbnail) while preserving held bitmaps and loads in flight
+    fn forget_unheld(&mut self) {
+        self.forget_unheld_matching(true);
     }
 
     /*
@@ -446,9 +455,14 @@ pub(crate) fn trim_full() {
     LOADER.locked().trim_full();
 }
 
-// drops all unheld full-size bitmaps when a layer hides or a Surface visit finishes
+// drops all unheld full-size bitmaps when a layer hides
 pub(crate) fn forget_unheld_full() {
     LOADER.locked().forget_unheld_full();
+}
+
+// drops all unheld bitmaps (full-size and thumbnails) when a Surface visit finishes
+pub(crate) fn forget_unheld() {
+    LOADER.locked().forget_unheld();
 }
 
 // none for a file that can't be read or decoded, like one still being written
@@ -823,5 +837,95 @@ mod tests {
             global.entries.remove(&global_held_key);
         }
         drop(global_held);
+    }
+
+    #[test]
+    fn forget_unheld_evicts_unheld_thumbnails_and_keeps_held_ones() {
+        let _turn = TEST_TURN.locked();
+        let key =
+            |name: &str, cover: Option<(u32, u32)>| -> Key { (PathBuf::from(name), cover, None) };
+        let mut cache = Loader::default();
+
+        let held_thumb = Arc::new(Bitmap::empty());
+        let held_thumb_key = key("thumb-held.png", Some((64, 64)));
+        let unheld_thumb_key = key("thumb-unheld.png", Some((64, 64)));
+        let failed_thumb_key = key("thumb-failed.png", Some((64, 64)));
+        let loading_thumb_key = key("thumb-loading.png", Some((64, 64)));
+        let unheld_full_key = key("full-unheld.png", None);
+
+        cache.entries.insert(
+            held_thumb_key.clone(),
+            Entry {
+                slot: Slot::Ready(Arc::clone(&held_thumb)),
+                used: 1,
+            },
+        );
+        cache.entries.insert(
+            unheld_thumb_key.clone(),
+            Entry {
+                slot: Slot::Ready(Arc::new(Bitmap::empty())),
+                used: 2,
+            },
+        );
+        cache.entries.insert(
+            failed_thumb_key.clone(),
+            Entry {
+                slot: Slot::Failed,
+                used: 3,
+            },
+        );
+        cache.entries.insert(
+            loading_thumb_key.clone(),
+            Entry {
+                slot: Slot::Loading,
+                used: 4,
+            },
+        );
+        cache.entries.insert(
+            unheld_full_key.clone(),
+            Entry {
+                slot: Slot::Ready(Arc::new(Bitmap::empty())),
+                used: 5,
+            },
+        );
+
+        cache.forget_unheld();
+
+        assert!(cache.entries.contains_key(&held_thumb_key));
+        assert!(cache.entries.contains_key(&loading_thumb_key));
+        assert!(!cache.entries.contains_key(&unheld_thumb_key));
+        assert!(!cache.entries.contains_key(&failed_thumb_key));
+        assert!(!cache.entries.contains_key(&unheld_full_key));
+
+        // global forget_unheld evicts unheld thumbnails while keeping held thumbnails
+        let global_held_thumb = Arc::new(Bitmap::empty());
+        let global_held_thumb_key = key("global-thumb-held.png", Some((64, 64)));
+        let global_unheld_thumb_key = key("global-thumb-unheld.png", Some((64, 64)));
+        {
+            let mut global = LOADER.locked();
+            global.entries.insert(
+                global_held_thumb_key.clone(),
+                Entry {
+                    slot: Slot::Ready(Arc::clone(&global_held_thumb)),
+                    used: 200,
+                },
+            );
+            global.entries.insert(
+                global_unheld_thumb_key.clone(),
+                Entry {
+                    slot: Slot::Ready(Arc::new(Bitmap::empty())),
+                    used: 201,
+                },
+            );
+        }
+        forget_unheld();
+        {
+            let mut global = LOADER.locked();
+            assert!(global.entries.contains_key(&global_held_thumb_key));
+            assert!(!global.entries.contains_key(&global_unheld_thumb_key));
+            global.entries.remove(&global_held_thumb_key);
+        }
+        drop(global_held_thumb);
+        drop(held_thumb);
     }
 }

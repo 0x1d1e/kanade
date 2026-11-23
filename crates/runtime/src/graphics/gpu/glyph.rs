@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use vello::Scene;
 use vello::kurbo::Affine;
 use vello::peniko::{Blob, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality};
@@ -47,7 +49,8 @@ impl Gpu {
         }
 
         self.glyph_generation = generation;
-        self.glyphs.clear();
+        self.glyphs = HashMap::new();
+        self.quads.forget_cold();
     }
 
     pub(super) fn draw_glyph(

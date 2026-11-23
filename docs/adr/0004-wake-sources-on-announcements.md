@@ -2,7 +2,7 @@
 
 Status: accepted (Phase 6, #40). Answers the plan §3 "revisit if profiling shows cost" row and the §11 idle wakeup risk.
 
-> Note (runtime migration): `dbus-monitor` and the two `udevadm` subprocesses were later replaced in-process by direct notification wakes (`notifications::wake`) and a single `NETLINK_KOBJECT_UEVENT` socket listener (`src/sources/uevent.rs`); `pactl subscribe` remains for PulseAudio/PipeWire.
+> Note (runtime migration): `dbus-monitor`, the two `udevadm` subprocesses, and `pactl subscribe` were later replaced in-process by direct notification wakes (`notifications::wake`), a single `NETLINK_KOBJECT_UEVENT` socket listener (`src/sources/uevent.rs`), and `src/sources/pulse.rs`'s existing libpulse subscription.
 
 ## Context
 

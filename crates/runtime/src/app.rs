@@ -26,6 +26,7 @@ impl App {
     }
 
     pub fn font(mut self, family: &str) -> Self {
+        font::set_default(family);
         self.font = Some(String::from(family));
 
         self
@@ -84,6 +85,12 @@ impl App {
      */
     pub fn on_key_release(mut self, handler: fn()) -> Self {
         self.on_key_release = Some(handler);
+
+        self
+    }
+
+    pub fn on_release(self, handler: fn()) -> Self {
+        crate::memory::set_release_hook(handler);
 
         self
     }

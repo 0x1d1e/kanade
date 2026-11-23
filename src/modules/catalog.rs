@@ -37,9 +37,6 @@ use crate::{
 
 use super::{CORE, Hooks, Module, Need, Provider, named, on, osd_reads, withheld};
 
-// what a source that waits on an announcer does without it (`sources::wake`)
-const POLLS: &str = "it polls instead, waking Kanade more often";
-
 // every Module, each after the Modules it requires
 pub const ALL: &[Module] = &[
     Module {
@@ -515,10 +512,6 @@ pub const ALL: &[Module] = &[
         optional: &["audio", "brightness"],
         warns: None,
         needs: &[
-            Need {
-                on: Provider::Program(osd::PULSE.program),
-                without: POLLS,
-            },
             Need {
                 on: Provider::Keyboards,
                 without: "a level key at its limit and Caps Lock and Num Lock show nothing",

@@ -39,6 +39,16 @@ pub mod weather;
 pub mod welcome;
 pub mod window;
 
+pub fn release_visit() {
+    crate::icon::clear_cache();
+    emoji::picture::clear_cache();
+    calendar::clear_cache();
+    clipboard::clear_cache();
+    launcher::clear_cache();
+    keys::clear_cache();
+    wallpapers::clear_cache();
+}
+
 /*
  * the face every pill-shaped control shares, the Notifications footer's, the Calendar's Add and
  * an empty state's Open Settings: one lifted fill and one outline, so no pill reads as another's

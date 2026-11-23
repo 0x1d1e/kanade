@@ -292,6 +292,10 @@ struct Memo {
 
 static MEMO: LazyLock<Mutex<Memo>> = LazyLock::new(Mutex::default);
 
+pub(super) fn clear_cache() {
+    *MEMO.locked() = Memo::default();
+}
+
 fn laid(query: &str) -> Arc<Laid> {
     let read = binds::binds();
     let mut memo = MEMO.locked();

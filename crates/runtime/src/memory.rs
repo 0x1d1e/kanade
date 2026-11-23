@@ -1,7 +1,15 @@
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::allocator;
 use crate::changes;
+
+// optional app-level cache cleanup hook invoked once per visit trim on the UI thread
+static RELEASE_HOOK: OnceLock<fn()> = OnceLock::new();
+
+pub(crate) fn set_release_hook(hook: fn()) {
+    let _ = RELEASE_HOOK.set(hook);
+}
 
 // a collapse has faded; the next frames drop what the visit cached, then one trim
 static AFTER_FRAME: AtomicBool = AtomicBool::new(false);
@@ -57,7 +65,12 @@ pub(crate) fn trim_if_due() -> bool {
         return false;
     }
 
-    crate::graphics::image::forget_unheld_full();
+    crate::graphics::image::forget_unheld();
+    crate::graphics::shape::forget_cold();
+    crate::graphics::release_pool();
+    if let Some(hook) = RELEASE_HOOK.get() {
+        hook();
+    }
     allocator::trim_heap();
 
     true

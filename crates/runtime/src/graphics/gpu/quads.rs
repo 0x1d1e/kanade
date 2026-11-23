@@ -57,3 +57,12 @@ pub struct Quads {
     // letters left for the batch after, put off by an atlas full of texels still being drawn
     deferred: Vec<Deferred>,
 }
+
+impl Quads {
+    pub(in crate::graphics::gpu) fn forget_cold(&mut self) {
+        self.atlas.reset_cold();
+        self.waiting.shrink_to(0);
+        self.runs.shrink_to(0);
+        self.pictures.shrink_to_fit();
+    }
+}

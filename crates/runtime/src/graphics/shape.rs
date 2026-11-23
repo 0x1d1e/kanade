@@ -461,6 +461,11 @@ thread_local! {
     static RUNS: RefCell<HashMap<Key, CachedRun>> = RefCell::new(HashMap::new());
 }
 
+pub(crate) fn forget_cold() {
+    LINES.with_borrow_mut(|lines| *lines = HashMap::new());
+    RUNS.with_borrow_mut(|runs| *runs = HashMap::new());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

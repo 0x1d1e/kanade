@@ -464,6 +464,11 @@ struct Shown {
 
 static SHOWN: LazyLock<Mutex<HashMap<String, Shown>>> = LazyLock::new(Mutex::default);
 
+pub(super) fn clear_cache() {
+    *MEMO.locked() = Memo::default();
+    SHOWN.locked().clear();
+}
+
 fn resolve_preview(
     previous: Option<Shown>,
     focused: Option<(u64, PathBuf)>,

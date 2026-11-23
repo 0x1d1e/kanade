@@ -447,6 +447,10 @@ struct Memo {
 
 static MEMO: LazyLock<Mutex<Memo>> = LazyLock::new(Mutex::default);
 
+pub(super) fn clear_cache() {
+    *MEMO.locked() = Memo::default();
+}
+
 // tests that read the one memo take turns
 #[cfg(test)]
 pub(super) static MEMO_TURN: Mutex<()> = Mutex::new(());

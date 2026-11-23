@@ -9,7 +9,7 @@ use std::time::Duration;
 const M_MMAP_THRESHOLD: c_int = -3;
 const M_ARENA_MAX: c_int = -8;
 
-const ONE_MEGABYTE: c_int = 1024 * 1024;
+const MMAP_THRESHOLD: c_int = 128 * 1024;
 
 const POOLS: c_int = 2;
 
@@ -31,7 +31,7 @@ unsafe extern "C" {
  */
 pub fn limit() {
     LIMIT.call_once(|| {
-        let mapped = unsafe { mallopt(M_MMAP_THRESHOLD, ONE_MEGABYTE) };
+        let mapped = unsafe { mallopt(M_MMAP_THRESHOLD, MMAP_THRESHOLD) };
         let pooled = unsafe { mallopt(M_ARENA_MAX, POOLS) };
 
         assert!(

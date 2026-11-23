@@ -26,7 +26,7 @@ use crate::sources::pulse::Audio;
 use kanade_runtime::{MutexExt, service::Service};
 
 use super::seat;
-use super::wake::{Announcer, Pace, Wakes};
+use super::wake::{Pace, Wakes};
 use crate::bus::{Argument, Bus, Value};
 use crate::config;
 use crate::island::activity::{
@@ -45,17 +45,6 @@ const PACE: Pace = Pace {
     settle: Duration::from_secs(1),
 
     idle: None,
-};
-
-// PulseAudio announces each change to a device's volume or mute, and to which is the default
-pub const PULSE: Announcer = Announcer {
-    program: "pactl",
-    args: &["subscribe"],
-    announces: |line| {
-        ["on sink #", "on source #", "on server"]
-            .iter()
-            .any(|on| line.contains(on))
-    },
 };
 
 // what the OSD shows
@@ -317,11 +306,6 @@ impl Reads {
         self.audio || self.brightness
     }
 
-    // only the announcers of what it reads, so an off Module starts no helper process
-    fn announcers(self) -> Vec<Announcer> {
-        self.audio.then_some(PULSE).into_iter().collect()
-    }
-
     fn uevents(self) -> Vec<&'static str> {
         self.brightness.then_some("backlight").into_iter().collect()
     }
@@ -574,7 +558,7 @@ fn changes(before: Option<Levels>, now: Levels) -> Vec<Osd> {
 
 // runs on its own thread for good; only while it reads something
 pub fn follow(reads: Reads) {
-    let mut wakes = Wakes::watch(PACE, reads.announcers(), &reads.uevents());
+    let mut wakes = Wakes::watch_pulse(PACE, Vec::new(), &reads.uevents(), reads.audio);
     let mut last = None;
 
     supervise::run("osd", || {

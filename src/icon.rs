@@ -227,6 +227,10 @@ const DRAWN_LIMIT: usize = 256;
 
 static DRAWN: LazyLock<Mutex<Drawn>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+pub fn clear_cache() {
+    *DRAWN.locked() = HashMap::new();
+}
+
 impl Icon {
     pub(crate) fn muted(self) -> Icon {
         match self {
