@@ -34,9 +34,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{LazyLock, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -247,10 +247,19 @@ static QUEUE: LazyLock<Queue<Message>> = LazyLock::new(Queue::new);
 static SIGN_IN: AtomicU64 = AtomicU64::new(0);
 
 // whether the sync thread found the events on disk the kept sign-in's since start (`Worker::vet`)
-static VOUCHED: AtomicBool = AtomicBool::new(false);
+pub(crate) static VOUCHED: AtomicBool = AtomicBool::new(false);
+
+static STARTED: Once = Once::new();
+
+// starts the sync thread on demand if not already running
+pub fn ensure_started() {
+    STARTED.call_once(|| crate::supervise::spawn("google-calendar", follow));
+}
 
 // what `kanade google-calendar` gets, asked on the draw thread, so nothing here waits on Google
 pub fn request(request: Request) -> Result<String, String> {
+    ensure_started();
+
     match request {
         Request::SignIn(path) => sign_in(&path),
         Request::SignOut => {
@@ -297,7 +306,7 @@ pub fn directory() -> Option<PathBuf> {
 }
 
 // the file that says a sign-in was kept
-fn marker() -> Option<PathBuf> {
+pub fn marker() -> Option<PathBuf> {
     config::base("XDG_STATE_HOME", ".local/state", home().as_deref()).map(|dir| dir.join(MARKER))
 }
 

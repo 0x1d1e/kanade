@@ -15,8 +15,8 @@
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::LazyLock;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{LazyLock, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -206,14 +206,22 @@ enum Message {
 // the fetch thread's queue, which outlives a restart of it
 static QUEUE: LazyLock<Queue<Message>> = LazyLock::new(Queue::new);
 
+static STARTED: Once = Once::new();
+
+// starts the fetch thread on demand if not already running
+pub fn ensure_started() {
+    STARTED.call_once(|| crate::supervise::spawn("calendar-subscriptions", follow));
+}
+
 // what `kanade calendar-subscriptions` gets, on the draw thread, so nothing here waits on a feed
 pub fn request(request: Request) -> Result<String, String> {
     match request {
         Request::Sync => {
-            if Subscriptions::read().feeds.is_empty() {
+            if Subscriptions::read().feeds.is_empty() && config::get().subscriptions.is_empty() {
                 return Err(String::from("no feeds; set calendar.subscriptions"));
             }
 
+            ensure_started();
             QUEUE.send(Message::Sync);
             Ok(String::from("fetching"))
         }
@@ -223,7 +231,13 @@ pub fn request(request: Request) -> Result<String, String> {
 
 // the config was read again
 pub fn reread() {
-    QUEUE.send(Message::Reread);
+    if STARTED.is_completed()
+        || !config::get().subscriptions.is_empty()
+        || directory().is_some_and(|dir| dir.exists())
+    {
+        ensure_started();
+        QUEUE.send(Message::Reread);
+    }
 }
 
 // the feeds' lines for `status`

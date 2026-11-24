@@ -60,11 +60,11 @@ pub(crate) fn note_drawn() {
 }
 
 // true the first time a visit's trim is taken, so a later wake does not trim again
-pub(crate) fn trim_if_due() -> bool {
-    if !TRIM.swap(false, Ordering::AcqRel) {
-        return false;
-    }
+pub(crate) fn take_trim() -> bool {
+    TRIM.swap(false, Ordering::AcqRel)
+}
 
+pub(crate) fn trim_caches() {
     crate::graphics::image::forget_unheld();
     crate::graphics::shape::forget_cold();
     crate::graphics::emoji::forget_cold();
@@ -77,6 +77,15 @@ pub(crate) fn trim_if_due() -> bool {
         hook();
     }
     allocator::trim_heap();
+}
+
+#[cfg(test)]
+pub(crate) fn trim_if_due() -> bool {
+    if !take_trim() {
+        return false;
+    }
+
+    trim_caches();
 
     true
 }

@@ -55,6 +55,12 @@ impl Gpu {
             .retain(|texture| texture.width() == width && texture.height() == height);
     }
 
+    // drop retained spares on visit collapse so device.poll can reclaim GPU device memory
+    pub(crate) fn release_spares(&mut self) {
+        self.spare.clear();
+        self.spare.shrink_to_fit();
+    }
+
     fn take(&mut self, width: u32, height: u32, usage: TextureUsages) -> Option<Texture> {
         let fits = |texture: &Texture| {
             texture.width() == width && texture.height() == height && texture.usage() == usage

@@ -934,8 +934,8 @@ notifications dnd on until <HH:MM>
             // fills an empty folder once, from the Favorites list: done, not stopped
             supervise::spawn_once("wallpaper-seed", wallpaper::seed);
 
-            // a moving wallpaper is drawn by the shell itself, over the still awww drew (ADR 0144)
-            supervise::spawn("wallpaper-moving", wallpaper_moving::run);
+            // a moving wallpaper is drawn by the shell itself, over the still awww drew (ADR 0144);
+            // its pacing thread starts on demand when `play` is first asked
 
             // what holds a moving wallpaper back: the lock, compositor overview, a fullscreen window
             crate::sources::compositor::watch_overview(wallpaper_moving::follow);
@@ -1129,7 +1129,13 @@ notifications dnd on until <HH:MM>
             },
         }],
         start: |app| {
-            supervise::spawn("google-calendar", google::follow);
+            if google::marker().is_some_and(|m| m.exists())
+                || google::directory().is_some_and(|d| d.exists())
+            {
+                google::ensure_started();
+            } else {
+                google::VOUCHED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             app
         },
     },
@@ -1160,7 +1166,11 @@ notifications dnd on until <HH:MM>
             },
         }],
         start: |app| {
-            supervise::spawn("calendar-subscriptions", subscriptions::follow);
+            if !config::get().subscriptions.is_empty()
+                || subscriptions::directory().is_some_and(|dir| dir.exists())
+            {
+                subscriptions::ensure_started();
+            }
             app
         },
     },
@@ -1582,23 +1592,14 @@ notifications dnd on until <HH:MM>
             app.window_per_monitor(gesture::window)
         },
     },
-    // keeps the session from going idle while on, by systemd-inhibit, which only it starts
+    // keeps the session from going idle while on, by logind's idle inhibitor
     Module {
         name: "caffeine",
         about: "Keeps the session awake on request",
         requires: &[CORE],
         optional: &[],
         warns: None,
-        needs: &[
-            Need {
-                on: Provider::Program(caffeine::INHIBIT),
-                without: "no caffeine",
-            },
-            Need {
-                on: Provider::Program(wake::SETPRIV),
-                without: "no caffeine, which could outlive Kanade without it",
-            },
-        ],
+        needs: &[],
         settings: &[],
         hooks: Hooks::NONE,
         verbs: &[Verb {

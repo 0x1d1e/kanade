@@ -9,7 +9,10 @@ pub fn insert(handle: &LoopHandle<'static, WaylandState>) {
 
     handle
         .insert_source(source, |_, _, state| {
-            crate::memory::trim_if_due();
+            if crate::memory::take_trim() {
+                state.release_gpu_spares();
+                crate::memory::trim_caches();
+            }
 
             if crate::memory::take_redraw() {
                 state.request_frames();

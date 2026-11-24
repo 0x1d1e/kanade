@@ -22,7 +22,7 @@ use std::f64;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, Once, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -169,9 +169,15 @@ static WAKE: Condvar = Condvar::new();
 // the file last told it cannot be drawn, so a file says so once and never twice
 static SAID: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+static STARTED: Once = Once::new();
+
 // asks for `path` to be drawn on `output` in place of what was drawn before
 pub fn play(path: PathBuf, output: Output) {
     ASKED.locked().newest = Some((path, output));
+
+    STARTED.call_once(|| {
+        crate::supervise::spawn("wallpaper-moving", run);
+    });
 
     WAKE.notify_all();
 }

@@ -4,21 +4,14 @@
 //! `off` lets it go idle again and `toggle` does whichever it is not. While on, a Persistent Ongoing
 //! Caffeine Activity says so and offers Turn off.
 //!
-//! logind holds the inhibitor for as long as the program that asked for it runs, and `src/bus.rs`'s `Bus`
-//! cannot hold the fd it hands back, so `systemd-inhibit` is a holder (ADR 0011): caffeine is on
-//! while it runs. A duration is its command, `sleep`, so the inhibitor ends on its own, counted
-//! like the timer while the machine is awake. Ending on its own, it ended caffeine, which is never
-//! turned on again. It runs only through setpriv, so it dies with Kanade; otherwise it could hold
-//! the inhibitor for good, with no Kanade left that knows of it.
-//!
-//! `on` only starts a holder, answered at once so the draw thread never waits on logind. The
-//! holder's command says when logind gave it the inhibitor, and only then does caffeine turn on,
-//! letting go of the holder before it, so it never lapses. The call is answered then (`Later`).
+//! logind holds the inhibitor for as long as the returned file descriptor (`OwnedFd`) stays open:
+//! dropping `Holding` on `turn_off()`, duration expiration, replacement, or exit closes the fd and
+//! releases the inhibitor immediately without spawning `systemd-inhibit` or `setpriv`.
 
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufReader, Read};
-use std::process::{Child, ChildStderr, ChildStdout, ExitStatus};
-use std::sync::Mutex;
+use std::io::{BufRead, BufReader, Read};
+use std::os::fd::OwnedFd;
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,57 +19,53 @@ use kanade_runtime::{MutexExt, service::Service};
 
 use super::capture::SHOWN;
 use super::timer;
-use super::wake::{self, NOT_FOUND, SETPRIV};
+use crate::bus::{Argument, Bus};
 use crate::island::activity::{
     Action, Activity, Awake, Detail, Id, Interrupt, Kind, Lifetime, Priority, Scope,
 };
 use crate::island::service::IslandService;
 use crate::later::Later;
 
-pub const INHIBIT: &str = "systemd-inhibit";
+const LOGIND: &str = "org.freedesktop.login1";
+const PATH: &str = "/org/freedesktop/login1";
+const MANAGER: &str = "org.freedesktop.login1.Manager";
 
 // the Activity's action that turns caffeine off
 pub const OFF: &str = "off";
 
-// the last lines systemd-inhibit printed, which say why it ended
+// the last lines a process printed before closing stderr (shared by night_light and dictation)
 const SAID: usize = 4;
-
-// what the inhibitor's command says once it runs, so once logind gave systemd-inhibit the inhibitor
-pub const HELD: &str = "held";
-
-// how long a holder may take to say it, after which it is given up on; logind answers in milliseconds
-pub const READY: Duration = Duration::from_secs(2);
 
 static CAFFEINE: Mutex<Caffeine> = Mutex::new(Caffeine {
     holding: None,
-    starting: None,
     issued: 0,
+    timer_running: false,
 });
+
+static CHANGED: Condvar = Condvar::new();
 
 #[derive(Default)]
 struct Caffeine {
     // the inhibitor's holder, none while caffeine is off
     holding: Option<Holding>,
 
-    // the newest `on`'s holder, until it holds the inhibitor and takes over from `holding`
-    starting: Option<Holding>,
-
     /*
      * the serials given out since Kanade started, never given again, so a serial names one
      * holder: a stale Turn off or end never mistakes a newer one
      */
     issued: u64,
+
+    // whether the duration timeout watcher thread is currently running
+    timer_running: bool,
 }
 
 struct Holding {
     serial: u64,
     length: Option<Duration>,
+    expires_at: Option<Instant>,
 
-    // the `kanade` call waiting for it to hold the inhibitor, while it starts
-    later: Option<Later>,
-
-    // reaped only once taken out of `holding` or `starting`, so while there its pid is its own
-    child: Child,
+    // closed immediately on drop, releasing logind's idle inhibitor
+    _fd: OwnedFd,
 }
 
 // what `kanade caffeine` asks; a duration ends it on its own, none holds it until turned off
@@ -118,23 +107,20 @@ pub fn holding() -> bool {
 }
 
 /*
- * the serial of the newest holder, one still starting or the one holding; none while caffeine is
- * off. A serial is never given again, so it names one `on`, and another `on` or an end changes it
+ * the serial of the newest holder; none while caffeine is off. A serial is never given again, so
+ * it names one `on`, and another `on` or an end changes it
  */
 pub fn newest() -> Option<u64> {
-    let caffeine = CAFFEINE.locked();
-
-    caffeine
-        .starting
+    CAFFEINE
+        .locked()
+        .holding
         .as_ref()
-        .or(caffeine.holding.as_ref())
         .map(|holder| holder.serial)
 }
 
 /*
- * does what `request` asks and answers `later` with how caffeine is left, an `on` once its holder
- * holds the inhibitor. Call it from the draw thread, which lives as long as Kanade: systemd-inhibit
- * dies with the thread that started it
+ * does what `request` asks and answers `later` with how caffeine is left. `on` acquires the idle
+ * inhibitor fd from logind directly and holds it until turned off, replaced, expired, or exit
  */
 pub fn request(request: Request, later: Later) {
     let mut caffeine = CAFFEINE.locked();
@@ -145,15 +131,14 @@ pub fn request(request: Request, later: Later) {
             caffeine.turn_off();
             later.done("off");
         }
-        Request::Toggle(_) if caffeine.holding.is_some() || caffeine.starting.is_some() => {
+        Request::Toggle(_) if caffeine.holding.is_some() => {
             caffeine.turn_off();
             later.done("off");
         }
-        Request::On(length) | Request::Toggle(length) => {
-            if let Err(why) = caffeine.turn_on(length, &later) {
-                later.refused(why);
-            }
-        }
+        Request::On(length) | Request::Toggle(length) => match caffeine.turn_on(length) {
+            Ok(_) => later.done(held_for(length)),
+            Err(why) => later.refused(why),
+        },
     }
 }
 
@@ -172,152 +157,71 @@ pub fn act(key: &str, serial: &str) {
     }
 }
 
+fn inhibit() -> Result<OwnedFd, String> {
+    Bus::system().call_fd(
+        LOGIND,
+        PATH,
+        MANAGER,
+        "Inhibit",
+        &[
+            Argument::from("idle"),
+            Argument::from("Kanade"),
+            Argument::from("Caffeine is on"),
+            Argument::from("block"),
+        ],
+    )
+}
+
 impl Caffeine {
-    // like "on for 1h", "off", and a line more while an `on` still starts
+    // like "on for 1h" or "off"
     fn status(&self) -> String {
-        let mut lines = vec![match &self.holding {
+        match &self.holding {
             Some(holding) => held_for(holding.length),
             None => String::from("off"),
-        }];
-
-        if self.starting.is_some() {
-            lines.push(String::from("starting"));
         }
-
-        lines.join("\n")
     }
 
-    /*
-     * starts a holder for a new inhibitor, in place of any still starting, which answers `later`
-     * once it holds (`follow`), or is given up on after `READY`
-     */
-    fn turn_on(&mut self, length: Option<Duration>, later: &Later) -> Result<(), String> {
-        self.start(length, later)
-            .inspect_err(|why| self.refused(why))
-    }
+    fn turn_on(&mut self, length: Option<Duration>) -> Result<u64, String> {
+        let fd = match inhibit() {
+            Ok(fd) => fd,
+            Err(why) => {
+                eprintln!("caffeine: did not turn on: {why}");
+                self.refused(&why);
+                return Err(why);
+            }
+        };
 
-    fn start(&mut self, length: Option<Duration>, later: &Later) -> Result<(), String> {
-        // setpriv says a missing program only once running, which is too late to refuse `on`
-        if !wake::found(INHIBIT) {
-            return Err(format!("{INHIBIT} not found"));
+        let expires_at = length.map(|duration| Instant::now() + duration);
+        if expires_at.is_some() && !self.timer_running {
+            if let Err(error) = thread::Builder::new()
+                .name(String::from("caffeine"))
+                .spawn(watch_timeout)
+            {
+                let why = format!("cannot start caffeine timer: {error}");
+                eprintln!("caffeine: did not turn on: {why}");
+                self.refused(&why);
+                return Err(why);
+            }
+            self.timer_running = true;
         }
-
-        // without it the inhibitor outlives Kanade, held for good by nothing that can let go of it
-        if !wake::found(SETPRIV) {
-            return Err(format!(
-                "{SETPRIV} not found, so the inhibitor could outlive Kanade"
-            ));
-        }
-
-        let arguments = arguments(length);
-        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-
-        let child = wake::hold_lock(INHIBIT, &arguments)
-            .map_err(|error| format!("cannot run {INHIBIT}: {error}"))?;
 
         self.issued += 1;
-        self.wait_on(&CAFFEINE, child, self.issued, length, later, READY)
-    }
+        let serial = self.issued;
 
-    /*
-     * makes `child`, as `serial`, the starting holder of `home`, which is `self` once unlocked,
-     * followed until it holds or ends and given up on after `patience`
-     */
-    fn wait_on(
-        &mut self,
-        home: &'static Mutex<Caffeine>,
-        mut child: Child,
-        serial: u64,
-        length: Option<Duration>,
-        later: &Later,
-        patience: Duration,
-    ) -> Result<(), String> {
-        let (held, said) = (child.stdout.take(), child.stderr.take());
-
-        let followed = thread::Builder::new()
-            .name(String::from("caffeine"))
-            .spawn(move || follow(home, held, said, serial))
-            .and_then(|_| {
-                thread::Builder::new()
-                    .name(String::from("caffeine wait"))
-                    .spawn(move || {
-                        thread::sleep(patience);
-                        home.locked().give_up(serial, patience);
-                    })
-            });
-
-        // either thread left finds it no longer starting
-        if let Err(error) = followed {
-            drop(child.kill());
-            drop(child.wait());
-
-            return Err(format!("cannot follow {INHIBIT}: {error}"));
-        }
-
-        release(self.starting.replace(Holding {
+        // Replace after acquiring the new fd so an active inhibitor never lapses on renewal
+        self.holding = Some(Holding {
             serial,
             length,
-            later: Some(later.clone()),
-            child,
-        }));
-
-        Ok(())
-    }
-
-    // the holder `serial` names holds the inhibitor: caffeine is on, the holder before let go of
-    fn held(&mut self, serial: u64) {
-        let Some(mut holding) = self.starting.take_if(|starting| starting.serial == serial) else {
-            return;
-        };
-
-        let length = holding.length;
-
-        if let Some(later) = holding.later.take() {
-            later.done(held_for(length));
-        }
-
-        release(self.holding.replace(holding));
+            expires_at,
+            _fd: fd,
+        });
+        CHANGED.notify_all();
         crate::idle::look();
 
-        // under the lock, so its end, which takes it, posts after
+        // Under the lock, so a later turn_off or expiry withdraws after
         IslandService::write().post(on(serial, length), Instant::now());
-    }
 
-    // the holder `serial` names ended, having printed `said`, before it held the inhibitor
-    fn ended_starting(&mut self, serial: u64, said: VecDeque<String>) {
-        let Some(mut starting) = self.starting.take_if(|starting| starting.serial == serial) else {
-            return;
-        };
-
-        // ending at all before it held, it failed, even as `sleep` would end
-        let why = ended(starting.child.wait(), said)
-            .err()
-            .unwrap_or_else(|| format!("{INHIBIT} ended before it held the inhibitor"));
-
-        self.failed_start(starting.later.take(), why);
-    }
-
-    // the holder `serial` names did not hold the inhibitor within `patience`
-    fn give_up(&mut self, serial: u64, patience: Duration) {
-        if let Some(mut starting) = self.starting.take_if(|starting| starting.serial == serial) {
-            let later = starting.later.take();
-
-            release(Some(starting));
-            self.failed_start(
-                later,
-                format!("{INHIBIT} did not hold the inhibitor within {patience:?}"),
-            );
-        }
-    }
-
-    // the `on` waited on is refused, and shown so as a keybind has no reply to read
-    fn failed_start(&self, later: Option<Later>, why: String) {
-        eprintln!("caffeine: did not turn on: {why}");
-        self.refused(&why);
-
-        if let Some(later) = later {
-            later.refused(why);
-        }
+        Ok(serial)
     }
 
     // an `on` that failed shows why, as a keybind has no reply to read; one already on stays on
@@ -328,87 +232,42 @@ impl Caffeine {
     }
 
     fn turn_off(&mut self) {
-        release(self.starting.take());
-
-        if self.holding.is_some() {
-            release(self.holding.take());
+        if self.holding.take().is_some() {
+            CHANGED.notify_all();
             crate::idle::look();
             IslandService::write().withdraw(&id(), Instant::now());
         }
     }
 
-    /*
-     * reaps the holder `serial` names, done printing `said`, and whether it ran out as asked or
-     * why not; none once it was let go of, or another took its place
-     */
-    fn end(&mut self, serial: u64, said: VecDeque<String>) -> Option<Result<(), String>> {
-        let mut holding = self.holding.take_if(|holding| holding.serial == serial)?;
-        crate::idle::look();
-
-        let ended = ended(holding.child.wait(), said);
-
-        if let Err(why) = &ended {
-            eprintln!("caffeine: turned off on its own: {why}");
-        }
-
-        Some(ended)
-    }
-}
-
-/*
- * logind lets go of the inhibitor once its holder dies, and the holder's command dies with it; a
- * call still waiting on it is left not knowing, as it was turned off or another `on` took its place
- */
-fn release(holding: Option<Holding>) {
-    if let Some(mut holding) = holding {
-        drop(holding.child.kill());
-        drop(holding.child.wait());
-
-        if let Some(later) = holding.later {
-            later.unknown(format!(
-                "caffeine was turned off, or another on took its place, before {INHIBIT} held the inhibitor"
-            ));
+    fn expire(&mut self) {
+        if self.holding.take().is_some() {
+            crate::idle::look();
+            IslandService::write().withdraw(&id(), Instant::now());
         }
     }
 }
 
-/*
- * follows the holder `serial` names: turns caffeine on once it says it holds the inhibitor, then
- * reads what it prints until it exits, and takes the Activity away, or shows why caffeine failed
- */
-fn follow(
-    home: &Mutex<Caffeine>,
-    held: Option<ChildStdout>,
-    said: Option<ChildStderr>,
-    serial: u64,
-) {
-    if !holds(held) {
-        let said = last_lines(said);
-        home.locked().ended_starting(serial, said);
-        return;
+fn watch_timeout() {
+    let mut caffeine = CAFFEINE.locked();
+
+    loop {
+        let Some(deadline) = caffeine.holding.as_ref().and_then(|h| h.expires_at) else {
+            caffeine.timer_running = false;
+            return;
+        };
+
+        let now = Instant::now();
+        if now >= deadline {
+            caffeine.expire();
+            caffeine.timer_running = false;
+            return;
+        }
+
+        let (guard, _) = CHANGED
+            .wait_timeout(caffeine, deadline.saturating_duration_since(now))
+            .unwrap_or_else(PoisonError::into_inner);
+        caffeine = guard;
     }
-
-    home.locked().held(serial);
-
-    let said = last_lines(said);
-    let mut caffeine = home.locked();
-
-    // under the lock, so a newer holder's start posts after
-    match caffeine.end(serial, said) {
-        Some(Ok(())) => IslandService::write().withdraw(&id(), Instant::now()),
-        Some(Err(why)) => IslandService::write().post(failed(why), Instant::now()),
-        None => {}
-    }
-}
-
-/*
- * whether `held` says `HELD` before it closes: systemd-inhibit runs its command, which says it,
- * only once logind gave it the inhibitor
- */
-pub fn holds(held: Option<impl Read>) -> bool {
-    held.into_iter()
-        .flat_map(|held| BufReader::new(held).lines().map_while(Result::ok))
-        .any(|line| line == HELD)
 }
 
 // the last `SAID` lines `said` prints until it closes
@@ -427,47 +286,6 @@ pub fn last_lines(said: Option<impl Read>) -> VecDeque<String> {
     }
 
     last
-}
-
-// whether a holder that exited as `status`, having printed `said`, ran out as asked, or why not
-pub fn ended(status: io::Result<ExitStatus>, said: VecDeque<String>) -> Result<(), String> {
-    match status {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) if status.code() == Some(NOT_FOUND) => Err(format!("{INHIBIT} not found")),
-        Ok(status) => {
-            let said = Vec::from(said).join("; ");
-
-            Err(match said.is_empty() {
-                true => format!("{INHIBIT} ended ({status})"),
-                false => format!("{INHIBIT} ended ({status}): {said}"),
-            })
-        }
-        Err(error) => Err(format!("{INHIBIT}: {error}")),
-    }
-}
-
-/*
- * an idle inhibitor that blocks, held by its command, which says `HELD`, then sleeps for the
- * duration, else for good
- */
-fn arguments(length: Option<Duration>) -> Vec<String> {
-    let held = match length {
-        Some(length) => length.as_secs().to_string(),
-        None => String::from("infinity"),
-    };
-
-    [
-        "--what=idle",
-        "--who=Kanade",
-        "--why=Caffeine is on",
-        "--mode=block",
-        "sh",
-        "-c",
-        &format!("echo {HELD}; exec sleep \"$0\""),
-        &held,
-    ]
-    .map(String::from)
-    .to_vec()
 }
 
 // like 1h30m, 25m or 90s as 1m30s, as `timer start` takes it

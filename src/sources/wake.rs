@@ -474,21 +474,6 @@ pub fn hold_stream(program: &str, args: &[&str]) -> io::Result<Child> {
 }
 
 /*
- * starts `program` as a holder of a lock, like an inhibitor, which a kill lets go of at once. Only
- * through setpriv, never without: a lock that outlived Kanade would be held for good. Its stdout
- * and stderr are piped, for when it holds the lock and why it ended
- */
-pub fn hold_lock(program: &str, args: &[&str]) -> io::Result<Child> {
-    Command::new(SETPRIV)
-        .args(["--pdeathsig", KILL, program])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-}
-
-/*
  * starts `program` as a holder of something the compositor gives back once it dies, like the
  * screen's gamma (ADR 0046). Only through setpriv, never without: it would hold it for good with no
  * Kanade left to stop it. Its stderr is piped, for why it ended; what it says on stdout is dropped

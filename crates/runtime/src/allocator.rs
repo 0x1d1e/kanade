@@ -2,8 +2,6 @@
 
 use std::ffi::c_int;
 use std::sync::Once;
-use std::thread;
-use std::time::Duration;
 
 // glibc's mallopt settings: the size served by its own mapping, and how many pools threads share
 const M_MMAP_THRESHOLD: c_int = -3;
@@ -12,9 +10,6 @@ const M_ARENA_MAX: c_int = -8;
 const MMAP_THRESHOLD: c_int = 128 * 1024;
 
 const POOLS: c_int = 2;
-
-// how often freed memory inside the pools is handed back
-const TRIM: Duration = Duration::from_secs(10);
 
 static LIMIT: Once = Once::new();
 
@@ -38,25 +33,13 @@ pub fn limit() {
             mapped == 1 && pooled == 1,
             "failed to set the allocator's limits"
         );
-
-        thread::spawn(trim);
     });
 }
 
 /*
  * a pool only shrinks from its end, so the gaps decoding, d-bus and niri's
- * events leave in the middle stay with the process; trimming gives them back.
- * the timer is the backstop: a collapse to Rest and a normal window close trim
- * once between frames, or a sample two seconds later still shows the freed heap
+ * events leave in the middle stay with the process; trimming gives them back
  */
-fn trim() {
-    loop {
-        thread::sleep(TRIM);
-
-        trim_heap();
-    }
-}
-
 pub(crate) fn trim_heap() {
     unsafe { malloc_trim(0) };
 }
