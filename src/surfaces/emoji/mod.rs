@@ -729,7 +729,7 @@ fn footer(search: &Search, count: usize) -> Row {
         Text::new(said)
             .size(theme::text::LABEL_SMALL)
             .color(if failed {
-                theme::island().on_surface
+                theme::signals().critical
             } else {
                 theme::island().on_surface_variant
             })

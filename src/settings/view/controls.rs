@@ -40,7 +40,7 @@ pub(crate) const FONT_FIELD: f32 = 320.0;
 pub(crate) const HALO: f32 = 4.0;
 pub(crate) const HEADING: f32 = 8.0;
 pub(crate) const MOST_MEASURE: f32 = 460.0;
-pub(crate) const RING: f32 = 2.0;
+pub(crate) use crate::theme::stroke::RING;
 pub(crate) const ROW_INSET: f32 = 14.0;
 pub(crate) const SECTIONS: f32 = 24.0;
 pub(crate) const VERDICT: f32 = 40.0;
@@ -93,7 +93,7 @@ pub(crate) fn change_all(changes: Vec<(Vec<String>, Option<Value>)>) {
 }
 
 pub(crate) fn hover_wash(roles: &ThemeRoles) -> Color {
-    theme::faded(roles.on_surface, 0.08)
+    roles.hover()
 }
 
 pub(crate) fn hover_primary(roles: &ThemeRoles) -> Color {

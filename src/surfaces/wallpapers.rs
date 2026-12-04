@@ -885,7 +885,7 @@ fn footer(monitor: &str, pick: &Pick, found: &[PathBuf], all: usize) -> Row {
     let said = Text::new(said)
         .size(theme::text::LABEL_SMALL)
         .color(if failed {
-            theme::island().on_surface
+            theme::signals().critical
         } else {
             theme::island().on_surface_variant
         })

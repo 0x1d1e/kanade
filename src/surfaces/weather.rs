@@ -470,32 +470,20 @@ fn missing(monitor: &str, state: &State) -> Rectangle {
     // a missing or refused location is settled in Settings, nothing else is the user's to fix
     let settle = matches!(state, State::Unset | State::Failed(Problem::Refused(_)));
 
-    let mut lines = children![
-        Icon::Cloud.draw(28.0),
-        Text::new(title)
-            .size(theme::text::BODY)
-            .color(theme::island().on_surface)
-            .weight(theme::text::SEMIBOLD),
-    ];
-
-    if !detail.is_empty() {
-        lines.push(Box::new(
-            Text::new(detail)
-                .size(theme::text::LABEL_SMALL)
-                .color(theme::island().on_surface_variant)
-                .weight(theme::text::MEDIUM),
-        ));
-    }
+    let mut extra: Vec<Box<dyn Widget>> = Vec::new();
 
     if settle {
-        lines.push(Box::new(search::settings_pill(monitor, search::DATA)));
+        extra.push(Box::new(search::settings_pill(monitor, search::DATA)));
     }
 
-    Rectangle::new()
-        .width(WIDTH)
-        .height(HEIGHT)
-        .align_child(Center, Center)
-        .child(Column::new(lines).gap(6.0).align(Center))
+    super::state::block(
+        Box::new(Icon::Cloud.draw(28.0)),
+        title,
+        detail,
+        extra,
+        WIDTH,
+        HEIGHT,
+    )
 }
 
 /*

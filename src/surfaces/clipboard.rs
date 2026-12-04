@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use kanade_runtime::ui::{Role, Semantics};
 use kanade_runtime::{
-    Center, Column, Cursor, Image, ImageState, Key, Padding, Parent, Rectangle, Row, Scroll, Size,
+    Center, Column, Cursor, Image, ImageState, Key, Padding, Parent, Rectangle, Row, Scroll,
     SpaceBetween, Stack, Start, Text, Widget, children,
 };
 use kanade_runtime::{
@@ -630,35 +630,14 @@ pub fn surface(monitor: &str, visit: u64) -> Rectangle {
 
 // what it means, in the middle of where the rows go
 fn state(title: &str, detail: &str) -> Rectangle {
-    let mut children = children![
-        Icon::Clipboard.draw(28.0),
-        Text::new(title)
-            .size(theme::text::BODY)
-            .color(theme::island().on_surface)
-            .weight(theme::text::SEMIBOLD),
-    ];
-
-    if !detail.is_empty() {
-        let detail = Text::new(detail)
-            .size(theme::text::LABEL_SMALL)
-            .color(theme::island().on_surface_variant)
-            .weight(theme::text::MEDIUM);
-
-        // centred while it fits, elided only when a long query does not, since elided text fills its
-        // width
-        let detail = match detail.width() {
-            Size::Fixed(natural) if natural <= width() => detail,
-            _ => detail.elide(),
-        };
-
-        children.push(Box::new(detail));
-    }
-
-    Rectangle::new()
-        .width(width())
-        .height(STATE.min(room()))
-        .align_child(Center, Center)
-        .child(Column::new(children).gap(6.0).align(Center))
+    super::state::block(
+        Box::new(Icon::Clipboard.draw(28.0)),
+        title,
+        detail,
+        Vec::new(),
+        width(),
+        STATE.min(room()),
+    )
 }
 
 /*
@@ -932,7 +911,10 @@ fn footer(search: &Search, found: usize, all: usize, pinned: usize) -> Row {
     Row::new(children![
         Text::new(count)
             .size(theme::text::LABEL_SMALL)
-            .color(theme::island().on_surface_variant)
+            .color(match search.copying {
+                Copying::Failed => theme::signals().critical,
+                _ => theme::island().on_surface_variant,
+            })
             .weight(theme::text::MEDIUM),
         pill,
     ])

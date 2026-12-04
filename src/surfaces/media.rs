@@ -318,7 +318,7 @@ fn chip(label: &str, width: f32, selected: bool, ring: bool, control: Control) -
         );
 
     let chip = if selected {
-        chip.fill(theme::island().surface_container_high)
+        chip.fill(theme::island().selected())
     } else {
         chip.border(1.0, theme::island().surface_container_high)
     };

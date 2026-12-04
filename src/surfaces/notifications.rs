@@ -718,28 +718,14 @@ fn header(count: usize) -> Row {
 
 // an icon and what it means, in the middle of where the cards go
 fn state(icon: Rectangle, title: &str, detail: &str) -> Rectangle {
-    let mut lines = children![
-        icon,
-        Text::new(title)
-            .size(theme::text::BODY)
-            .color(theme::island().on_surface)
-            .weight(theme::text::SEMIBOLD),
-    ];
-
-    if !detail.is_empty() {
-        lines.push(Box::new(
-            Text::new(detail)
-                .size(theme::text::LABEL_SMALL)
-                .color(theme::island().on_surface_variant)
-                .weight(theme::text::MEDIUM),
-        ));
-    }
-
-    Rectangle::new()
-        .width(width())
-        .height(STATE.min(room()))
-        .align_child(Center, Center)
-        .child(Column::new(lines).gap(6.0).align(Center))
+    super::state::block(
+        Box::new(icon),
+        title,
+        detail,
+        Vec::new(),
+        width(),
+        STATE.min(room()),
+    )
 }
 
 /*
