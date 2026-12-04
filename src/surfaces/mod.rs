@@ -9,6 +9,7 @@ use kanade_runtime::{MutexExt, service::Service};
 use crate::island::presentation::Surface;
 use crate::island::service::IslandService;
 use crate::theme;
+use crate::theme::stroke::RING;
 
 pub mod auth;
 pub mod calendar;
@@ -123,9 +124,6 @@ fn store<S: Service + PartialEq>(next: S) {
         *S::write() = next;
     }
 }
-
-// the keyboard focus, thick enough to see on any part
-const RING: f32 = 2.0;
 
 // the one focus mark every Surface draws, so the keyboard reads the same everywhere
 trait Outline {

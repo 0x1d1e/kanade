@@ -1946,7 +1946,7 @@ fn row(
         );
 
     let row = if selected {
-        row.fill(theme::island().surface_container)
+        row.fill(theme::island().selected())
     } else {
         row
     };

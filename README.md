@@ -173,6 +173,7 @@ Kanade runs without these packages, but individual features require them:
 | [SDDM](docs/wiki/SDDM.md) | Matching SDDM login theme generation via `kanade sddm`. |
 | [Architecture decisions](docs/adr/) | Decisions and supersessions. |
 | [Domain terms](CONTEXT.md) | Canonical domain language, invariants, and naming rules. |
+| [Design language](docs/design-language.md) | The visual, motion and interaction grammar: materials, springs, states and what is staged. |
 | [Branding](docs/branding.md) | Mascot assets, mark specifications, and visual identity. |
 
 ## Acknowledgements

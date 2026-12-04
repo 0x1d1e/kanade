@@ -347,6 +347,20 @@ pub mod space {
     pub const TARGET: f32 = 24.0;
 }
 
+// the widths of the lines the shell draws around and under its content
+pub mod stroke {
+    // the keyboard's ring around the target it is on, on the Island and in Settings alike
+    pub const RING: f32 = 2.0;
+}
+
+/*
+ * how far a pointer's state lifts a target's ground. Each is a wash of a role over whatever the
+ * target already sits on, so one value reads on every step of the ramp: the eye needs a change it
+ * can see, and the text on the ground must keep its contrast through it
+ */
+const HOVER: f32 = 0.07;
+const SELECTED: f32 = 0.16;
+
 // roles used by the Settings window and other shell-owned windows, in the tone `appearance.tone` sets
 pub fn roles() -> ThemeRoles {
     crate::appearance::roles(crate::config::get().appearance.tone)
@@ -387,6 +401,16 @@ impl ThemeRoles {
     // a card on the page: a step the eye finds without a shadow, where `surface_container` is faint
     pub fn card(&self) -> Color {
         mix(self.surface, self.on_surface, 0.05)
+    }
+
+    // a pointer over a target: the faintest lift the eye reads, on any ground
+    pub fn hover(&self) -> Color {
+        faded(self.on_surface, HOVER)
+    }
+
+    // a chosen row, tile or page: the accent's own quiet ground
+    pub fn selected(&self) -> Color {
+        faded(self.primary, SELECTED)
     }
 
     // the keyboard's ring: the accent while it is 3:1 against every ground, else the text color
@@ -522,6 +546,37 @@ mod tests {
             for ground in roles.grounds() {
                 assert!(contrast(roles.edge(), ground) >= 3.0, "edge on {ground:?}");
                 assert!(contrast(roles.ring(), ground) >= 3.0, "ring on {ground:?}");
+            }
+        }
+    }
+
+    // a state's wash reads on every ground without costing the text its contrast: the three
+    // states are one grammar, so each must be visible and each must leave the ink readable
+    #[test]
+    fn a_state_wash_reads_without_costing_text_its_contrast() {
+        let dark = Color::rgb(18, 19, 22);
+        let light = Color::rgb(250, 248, 252);
+        let near_black = Color::rgb(230, 225, 232);
+        let near_white = Color::rgb(30, 28, 34);
+
+        for roles in [
+            ISLAND_DARK,
+            ISLAND_LIGHT,
+            roles(dark, near_black, Color::rgb(208, 188, 255), 20, 36),
+            roles(light, near_white, Color::rgb(103, 80, 164), 14, 26),
+            roles(dark, near_black, Color::rgb(60, 50, 90), 20, 36),
+            roles(light, near_white, Color::rgb(230, 220, 255), 14, 26),
+        ] {
+            for ground in roles.grounds() {
+                for (name, wash) in [("hover", roles.hover()), ("selected", roles.selected())] {
+                    let washed = over(wash, ground);
+
+                    assert_ne!(washed, ground, "{name} on {ground:?}");
+                    assert!(
+                        contrast(roles.on_surface, washed) >= 4.5,
+                        "{name} text on {ground:?}"
+                    );
+                }
             }
         }
     }

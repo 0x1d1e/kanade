@@ -932,7 +932,10 @@ fn footer(search: &Search, found: usize, all: usize, pinned: usize) -> Row {
     Row::new(children![
         Text::new(count)
             .size(theme::text::LABEL_SMALL)
-            .color(theme::island().on_surface_variant)
+            .color(match search.copying {
+                Copying::Failed => theme::signals().critical,
+                _ => theme::island().on_surface_variant,
+            })
             .weight(theme::text::MEDIUM),
         pill,
     ])
