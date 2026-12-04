@@ -122,7 +122,8 @@ Recorded here so the next change starts from the truth, not from a redesign of w
 1. Hover in Island Surfaces: no Surface registers `on_hover` today; Settings and the Dock do.
 2. Calendar's agenda state keeps its own column: it lays out two pills under the line, where the
    shared block centers an icon, a title and a detail.
-3. Notifications' own ring (`At::place`) folded into `surfaces/ring.rs`.
+3. Notifications already keeps a `Ring<At>`; only its grid mapping (`At::place`) is its own,
+   because its rows are cards, stacks, heads and actions rather than one kind of row.
 4. One motion token set: the Banner, Dock, autohide and Satellite responses drift from the
    Island's.
 5. Reduced motion on a reload: a motion already under way keeps its own timings by design
