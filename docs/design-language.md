@@ -95,8 +95,8 @@ The grammar, and where each state lives today:
 | focused | the keyboard ring is on it | 2 px `theme::stroke::RING`, `on_surface` on the Island, `roles.ring()` in Settings |
 | selected | a row, chip or page is chosen | `ThemeRoles::selected()`; Launcher result rows, Media chips |
 | disabled | it has nothing to do | `theme::DISABLED` opacity (0.35) |
-| loading | work is under way | per-Surface text; **staged** as one block |
-| empty | there is nothing to show | per-Surface state block; **staged** as one block |
+| loading | work is under way | `src/surfaces/state.rs::block` |
+| empty | there is nothing to show | `src/surfaces/state.rs::block` |
 | error | it failed | the signal `critical` ink (`theme::signals()`) |
 | interrupted | a form is leaving as another arrives | the content crossfade; pointer input only at half opacity |
 
@@ -120,9 +120,8 @@ target is smaller than 24. Radius: hairline 1.5, art 6/9/10, row 12, card 16.
 Recorded here so the next change starts from the truth, not from a redesign of what already works:
 
 1. Hover in Island Surfaces: no Surface registers `on_hover` today; Settings and the Dock do.
-2. One state block (empty, loading, error) instead of the seven copies in `search.rs`,
-   `controls/list.rs`, `notifications.rs`, `clipboard.rs`, `launcher/mod.rs`, `calendar.rs`,
-   `weather.rs`.
+2. Calendar's agenda state keeps its own column: it lays out two pills under the line, where the
+   shared block centers an icon, a title and a detail.
 3. Notifications' own ring (`At::place`) folded into `surfaces/ring.rs`.
 4. One motion token set: the Banner, Dock, autohide and Satellite responses drift from the
    Island's.

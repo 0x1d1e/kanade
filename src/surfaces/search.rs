@@ -3,7 +3,7 @@
 
 use kanade_runtime::ui::{Role, Semantics};
 use kanade_runtime::{
-    Center, Column, Cursor, Padding, Rectangle, Row, Size, Start, Text, Widget, children,
+    Center, Cursor, Padding, Rectangle, Row, Size, Start, Text, Widget, children,
 };
 
 use crate::icon::Icon;
@@ -137,37 +137,17 @@ pub fn state_with(
     width: f32,
     height: f32,
 ) -> Rectangle {
-    let mut lines = children![
-        icon.draw(ICON_GLYPH),
-        Text::new(title)
-            .size(theme::text::BODY)
-            .color(theme::island().on_surface)
-            .weight(theme::text::SEMIBOLD),
-    ];
-
-    if !detail.is_empty() {
-        let text = Text::new(detail)
-            .size(theme::text::LABEL_SMALL)
-            .color(theme::island().on_surface_variant)
-            .weight(theme::text::MEDIUM);
-
-        // centred while it fits, elided only when a long one does not, since elided text fills its
-        // width
-        lines.push(Box::new(match text.width() {
-            Size::Fixed(natural) if natural <= width => text,
-            _ => text.elide(),
-        }));
-    }
-
-    if let Some(action) = action {
-        lines.push(Box::new(action));
-    }
-
-    Rectangle::new()
-        .width(width)
-        .height(height)
-        .align_child(Center, Center)
-        .child(Column::new(lines).gap(6.0).align(Center))
+    super::state::block(
+        Box::new(icon.draw(ICON_GLYPH)),
+        title,
+        detail,
+        action
+            .into_iter()
+            .map(|action| Box::new(action) as Box<dyn Widget>)
+            .collect(),
+        width,
+        height,
+    )
 }
 
 // the Settings page that holds the wallpaper folder, the calendars and the weather location

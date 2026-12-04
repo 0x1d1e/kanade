@@ -31,6 +31,7 @@ pub mod screen_time;
 mod search;
 pub mod session;
 pub(crate) mod slider;
+mod state;
 pub mod strip;
 pub mod timer;
 pub mod tray;

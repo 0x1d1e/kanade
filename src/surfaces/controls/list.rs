@@ -212,28 +212,14 @@ impl Rows {
 
     // what it means, in the middle of where the rows go
     pub fn state(self, icon: Icon, title: &str, detail: &str) -> Rectangle {
-        let mut lines = children![
-            icon.on(28.0, theme::island().on_surface_variant),
-            Text::new(title)
-                .size(theme::text::BODY)
-                .color(theme::island().on_surface)
-                .weight(theme::text::SEMIBOLD),
-        ];
-
-        if !detail.is_empty() {
-            lines.push(Box::new(
-                Text::new(detail)
-                    .size(theme::text::LABEL_SMALL)
-                    .color(theme::island().on_surface_variant)
-                    .weight(theme::text::MEDIUM),
-            ));
-        }
-
-        Rectangle::new()
-            .width(self.width)
-            .height(LIST)
-            .align_child(Center, Center)
-            .child(Column::new(lines).gap(6.0).align(Center))
+        crate::surfaces::state::block(
+            Box::new(icon.on(28.0, theme::island().on_surface_variant)),
+            title,
+            detail,
+            Vec::new(),
+            self.width,
+            LIST,
+        )
     }
 }
 

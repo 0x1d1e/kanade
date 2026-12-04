@@ -1638,33 +1638,14 @@ fn cursor_text(query: &str, caret: usize, room: f32, caret_widget: Rectangle) ->
 
 // what it means, in the middle of where the rows go
 fn state(title: &str, detail: &str) -> Rectangle {
-    let mut lines = children![
-        Icon::Search.draw(28.0),
-        Text::new(title)
-            .size(theme::text::BODY)
-            .color(theme::island().on_surface)
-            .weight(theme::text::SEMIBOLD),
-    ];
-
-    if !detail.is_empty() {
-        let text = Text::new(detail)
-            .size(theme::text::LABEL_SMALL)
-            .color(theme::island().on_surface_variant)
-            .weight(theme::text::MEDIUM);
-
-        // centred while it fits, elided only when a long query does not, since elided text fills
-        // its width
-        lines.push(Box::new(match text.width() {
-            Size::Fixed(natural) if natural <= width() => text,
-            _ => text.elide(),
-        }));
-    }
-
-    Rectangle::new()
-        .width(width())
-        .height(STATE.min(room()))
-        .align_child(Center, Center)
-        .child(Column::new(lines).gap(6.0).align(Center))
+    super::state::block(
+        Box::new(Icon::Search.draw(28.0)),
+        title,
+        detail,
+        Vec::new(),
+        width(),
+        STATE.min(room()),
+    )
 }
 
 /*
